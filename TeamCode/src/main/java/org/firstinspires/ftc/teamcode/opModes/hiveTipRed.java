@@ -34,25 +34,6 @@ import org.firstinspires.ftc.teamcode.pedro.Constants;
 
 import java.util.List;
 
-/**
- * HIVE-tip partner auto, rebuilt on the BACK END of fastRed2Tip (28 Nov 2026).
- *
- * The robot starts where the fast auto's path 5 ends (against the wall, facing +Y), with the
- * turret already at the wall-shot position so the Limelight (on the turret) is looking at the
- * HIVE from the first frame. Then:
- *
- *   1. Wait for the HIVE tip (Limelight, tipWatchCell), flywheel already spinning.
- *   2. Wall shot (fast auto shot 2: turret FAR_WALL_TURRET_POSITION, shot1Tps here).
- *   3. Path 6 (pass-through) -> path 7 second flower -> bump -> second-flower shot.
- *   4. Park (path 8) and lift the flower.
- *
- * Everything after the tip is the fast auto's code and settings: stall detection on every
- * path, pass-through, stable-band spool, fixed per-shot TPS, the flower bump, auto feed speeds
- * from RobotConstants. If you retune the fast auto's back end, copy the same values here.
- *
- * Tip backup: if no tip within HIVE_TIP_WAIT_SECONDS, SHOOT_ON_TIP_TIMEOUT = true shoots and
- * runs the rest anyway; false skips everything and only parks.
- */
 @Configurable
 @Autonomous(name = "hiveTipRed", group = "Main")
 public class hiveTipRed extends OpMode {

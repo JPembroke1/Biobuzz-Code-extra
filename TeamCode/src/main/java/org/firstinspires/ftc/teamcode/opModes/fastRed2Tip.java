@@ -34,40 +34,6 @@ import org.firstinspires.ftc.teamcode.pedro.Constants;
 
 import java.util.List;
 
-/**
- * FAST version of FlowerRedAuto. Same route and the same shots; the original
- * FlowerRedAuto is untouched, so you can switch back from the Driver Station.
- *
- * Where the time comes from (every change is a Panels tunable; the old value
- * is in the comment next to it):
- *
- *  1. PASS-THROUGH legs. Paths 1, 3, 4 and 6 no longer stop at their end
- *     point: the next path starts as soon as the robot is within
- *     passThroughToleranceIn, without braking. Only legs that end at a pickup,
- *     the wall or a shot still stop properly.
- *  2. Faster path speeds (approach, collect, wall approach, drive).
- *  3. Shooter spins up in start(), so the preload shot doesn't wait for it.
- *  4. Shorter settle, blocker release, feed, intake hold and flower timings.
- *  5. Limelight fine aim on each shot (same as the other autos), with a short
- *     timeout so it never costs more than visionAimTimeoutSeconds.
- *
- * Shooting (26 Nov 2026): the same aiming and regression as the TeleOp.
- *  - POSE AIM: for each shot the turret aims from odometry at the red goal
- *    (goal coordinates and upper/lower switch taken from CombinedTeleOp, so
- *    there is one place to tune them), with the Limelight correcting the aim
- *    when the goal cluster is in view (Turret "vision correction").
- *    If the pose is bad or the goal is outside the turret's arc, the shot
- *    falls back to its preset position + Limelight fine aim, as before.
- *  - LUT REGRESSION: the flywheel speed and hood come from the Outtake
- *    lookup table, using the distance from the turret to the goal. The
- *    distance is sent every loop, so the flywheel is already near the right
- *    speed when the robot arrives. Outside the table it clamps (Outtake
- *    CLAMP_DISTANCE_TO_RANGE); with no valid distance it uses outtakeTps.
- *
- * Tune it back toward the old values if anything gets unreliable. The things
- * most likely to need it: FLOWER_FEED_SECONDS (all balls out?), the hold
- * times (all pollen in?) and DRIVE_SPEED on paths 4/6 (heading wobble).
- */
 @Configurable
 @Autonomous(name = "fastRed2Tip", group = "Main")
 public class fastRed2Tip extends OpMode {
@@ -109,13 +75,25 @@ public class fastRed2Tip extends OpMode {
     // spin-up (running fast) fed straight away and the balls went long. Leaving the band
     // restarts the spoolUpExtraSeconds clock.
     public static double shooterStableBandFraction = 0.03;
+    /*
+     * true (29 Nov 2026) = steady speed is tracked all the time, not only from the start of
+     * each shot. The flywheel goes straight to the next shot's speed while driving, so it has
+     * usually been steady for spoolUpExtraSeconds already when the robot arrives: the shot
+     * then fires as soon as the turret and blocker are ready. Same protection against
+     * overshoot (still needs spoolUpExtraSeconds inside the band at THIS shot's speed).
+     * false = old behaviour (the steady-speed timer starts when the shot starts).
+     */
+    public static boolean trackSteadySpeedContinuously = true;
     // The preload spins up from rest, so it gets longer before the "shoot anyway" timeout.
     public static double preloadReadyTimeoutSeconds = 2.5;
     // The turret is set to the preload position in init, so the first shot doesn't wait for it.
     public static boolean firstShotSkipSettle = true;
     public static double BLOCK_RELEASE_SECONDS = 0.35;        // was 0.40
     public static double PRELOAD_FEED_SECONDS = 0.80;         // was 1.00
-    public static double FLOWER_FEED_SECONDS = 1.30;          // was 1.60
+    // Flower shots, split so each can be tuned (29 Nov 2026: 1.30 -> 1.00; video showed the
+    // slot empty about 0.55-0.65 s into each feed, so 1.00 still leaves ~0.35 s spare)
+    public static double wallShotFeedSeconds = 1.00;          // shot 2, first flower's balls
+    public static double secondFlowerFeedSeconds = 1.00;      // shot 3, second flower's balls
 
     public static double FIRST_FLOWER_INTAKE_HOLD_SECONDS = 0.50;   // was 0.75
     public static double SECOND_FLOWER_INTAKE_HOLD_SECONDS = 0.35;  // was 0.45
@@ -152,6 +130,22 @@ public class fastRed2Tip extends OpMode {
     // still at speed when it reaches the hand-off point, and path 5 takes over there. If the
     // robot passes the hand-off point off to one side, crossing it still counts. 0 = old way.
     public static double path4OvershootIn = 12.0;
+
+    /*
+     * Path 5 at full speed (29 Nov 2026). Path 5 used to run at WALL_APPROACH_SPEED the whole
+     * way, so the robot dropped from full speed to half at the 4 -> 5 hand-off (the lurch).
+     * Now path 5 is split:
+     *   PATH 5 FAST: full speed (path5FastSpeed) from the hand-off to wallSeatDistanceIn short
+     *                of the wall, passing straight through, so 4 -> 5 doesn't change speed;
+     *   PATH 5 SEAT: the last wallSeatDistanceIn at WALL_APPROACH_SPEED into the wall, ended
+     *                by the wall stall exit as before (no hard hit on the wall).
+     * If it still hits the wall hard, raise wallSeatDistanceIn; if the seat feels slow, lower
+     * it. path5FastEnabled = false = old single slow path 5.
+     */
+    public static boolean path5FastEnabled = true;
+    public static double path5FastSpeed = 0.95;
+    public static double wallSeatDistanceIn = 8.0;
+    public static double PATH5_SEAT_TIMEOUT_SECONDS = 1.2;
 
     // FAST: spin the shooter up in start() so the preload shot doesn't wait for it.
     public static boolean spinUpAtStart = true;
@@ -270,6 +264,7 @@ public class fastRed2Tip extends OpMode {
     private double turretMoveTime = 0.0;
     private boolean legDone = false;
     private double shooterFirstReadyTime = -1.0;   // when the shooter entered the stable band
+    private double steadyTrackTargetTps = Double.NaN; // target the steady timer is for
     private double activeReadyTimeoutSeconds = 1.5;
 
     // Limelight shot state
@@ -395,6 +390,30 @@ public class fastRed2Tip extends OpMode {
     private Leg leg5() {
         return new Leg(shiftTowardHive(point5Start), point5, WALL_APPROACH_SPEED, false, true,
                 PATH5_TIMEOUT_SECONDS, "PATH 5");
+    }
+
+    /** Where the fast part of path 5 ends: wallSeatDistanceIn back from the wall point. */
+    private Pose wallSeatStart() {
+        Pose from = shiftTowardHive(point5Start);
+        double dx = from.x() - point5.x();
+        double dy = from.y() - point5.y();
+        double len = Math.hypot(dx, dy);
+        double back = Math.max(0.0, Math.min(len, wallSeatDistanceIn));
+        if (len < 1e-6) return point5;
+        return new Pose(point5.x() + dx / len * back, point5.y() + dy / len * back,
+                point5.heading());
+    }
+
+    /** Full-speed part of path 5, passing straight into the seat leg. */
+    private Leg leg5Fast() {
+        return new Leg(shiftTowardHive(point5Start), wallSeatStart(), path5FastSpeed, false, false,
+                PATH5_TIMEOUT_SECONDS, "PATH 5 FAST", true);
+    }
+
+    /** Last few inches into the wall, slow, ended by the wall stall exit. */
+    private Leg leg5Seat() {
+        return new Leg(wallSeatStart(), point5, WALL_APPROACH_SPEED, false, true,
+                PATH5_SEAT_TIMEOUT_SECONDS, "PATH 5 SEAT");
     }
 
     private Leg leg6() {
@@ -723,6 +742,7 @@ public class fastRed2Tip extends OpMode {
         // Off while the per-shot speeds are in use.
         outtake.setGoalDistance(useLutRegression && !useShotTps ? distanceToGoalIn : Double.NaN);
         outtake.update();
+        updateSteadySpeedTracker();
 
         // Throttled: building and sending ~60 telemetry lines every loop skews loop timing.
         if (lastTelemetryTime < 0.0 || loopNow - lastTelemetryTime >= TELEMETRY_INTERVAL_SECONDS) {
@@ -759,13 +779,17 @@ public class fastRed2Tip extends OpMode {
                 bumpFirstFlower(),
                 reverseAndLiftFlower(),
                 followTravel(leg4()),
-                followTravelPreAim(leg5(), FAR_WALL_TURRET_POSITION),
-                shootCycle(FAR_WALL_TURRET_POSITION, FLOWER_FEED_SECONDS),
+                path5FastEnabled
+                        ? sequential(
+                        followTravelPreAim(leg5Fast(), FAR_WALL_TURRET_POSITION),
+                        followLeg(leg5Seat()))
+                        : followTravelPreAim(leg5(), FAR_WALL_TURRET_POSITION),
+                shootCycle(FAR_WALL_TURRET_POSITION, wallShotFeedSeconds),
                 followTravel(leg6()),
                 collectFlower(leg7(), SECOND_FLOWER_INTAKE_HOLD_SECONDS,
                         SECOND_FLOWER_TURRET_POSITION),
                 bumpSecondFlower(),
-                shootCycle(SECOND_FLOWER_TURRET_POSITION, FLOWER_FEED_SECONDS),
+                shootCycle(SECOND_FLOWER_TURRET_POSITION, secondFlowerFeedSeconds),
                 parkAndLiftFlower(),
                 instant(this::finishAutoMechanisms)
         );
@@ -930,7 +954,7 @@ public class fastRed2Tip extends OpMode {
         startShooterReadyWait();
         stopIntakeAndBlock();
         shootStartTime = getRuntime();
-        shooterFirstReadyTime = -1.0;
+        if (!trackSteadySpeedContinuously) shooterFirstReadyTime = -1.0;
         shootFeedSeconds = feedSeconds;
         shootPhase = ShootPhase.WAIT;
         visionLocked = false;
@@ -1051,7 +1075,14 @@ public class fastRed2Tip extends OpMode {
      * settles, the ready timeout fires the shot anyway so the auto can't stall.
      */
     private boolean shooterSpooled(double now) {
-        if (shooterInStableBand()) {
+        if (trackSteadySpeedContinuously) {
+            // The timer is kept by updateSteadySpeedTracker(); it must be for THIS target
+            boolean sameTarget = Math.abs(outtake.getTargetTPS() - steadyTrackTargetTps) <= 0.5;
+            if (sameTarget && shooterInStableBand() && shooterFirstReadyTime >= 0.0
+                    && now - shooterFirstReadyTime >= Math.max(0.0, spoolUpExtraSeconds)) {
+                return true;
+            }
+        } else if (shooterInStableBand()) {
             if (shooterFirstReadyTime < 0.0) shooterFirstReadyTime = now;
             if (now - shooterFirstReadyTime >= Math.max(0.0, spoolUpExtraSeconds)) return true;
         } else {
@@ -1062,6 +1093,24 @@ public class fastRed2Tip extends OpMode {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Every loop: how long the flywheel has been inside the stable band at its current
+     * target. Restarts when the target changes or the speed leaves the band.
+     */
+    private void updateSteadySpeedTracker() {
+        if (!trackSteadySpeedContinuously) return;
+        double target = outtake.getTargetTPS();
+        if (!(Math.abs(target - steadyTrackTargetTps) <= 0.5)) {   // also true for NaN
+            steadyTrackTargetTps = target;
+            shooterFirstReadyTime = -1.0;
+        }
+        if (shooterInStableBand()) {
+            if (shooterFirstReadyTime < 0.0) shooterFirstReadyTime = getRuntime();
+        } else {
+            shooterFirstReadyTime = -1.0;
+        }
     }
 
     private boolean shooterInStableBand() {
@@ -1315,6 +1364,8 @@ public class fastRed2Tip extends OpMode {
     }
 
     private void resetRuntimeState() {
+        steadyTrackTargetTps = Double.NaN;
+        shooterFirstReadyTime = -1.0;
         activeTurretPosition = TRAVEL_TURRET_POSITION;
         shotCount = 0;
         shooterReadyStartTime = 0.0;
