@@ -32,66 +32,10 @@ import java.util.List;
  * Goal naming: the "upper" and "lower" goals here are the two goals at
  * different field Y positions. In Turret they map to the per-goal angle
  * trims:
- *
+
  *   UPPER goal -> Turret.HIGH_GOAL_ANGLE_TRIM_DEG
  *   LOWER goal -> Turret.LOW_GOAL_ANGLE_TRIM_DEG
- *
- * The goal coordinates themselves are the RED_ UPPER/LOWER fields in this
- * class; blue uses the same ones (blueUsesRedField, the field plays the same
- * from either side). The Turret's own RED_LOW_GOAL_X/Y style coordinate
- * fields are not used by this TeleOp.
- *
- * Feeding: the safety checks (shooter on, aim, regression, at speed) are
- * made once when the right trigger starts a burst. While the trigger stays
- * held the burst keeps going, so the flywheel dipping after each ball does
- * not stop and restart the feed. Set checkOnlyAtBurstStart = false to
- * go back to checking every loop.
- *
- * Robustness (disconnect investigation):
- *  1. stop() does not call follower.update(). That reads the Pinpoint over
- *     I2C and can block stop() if the bus has faulted, which makes the SDK
- *     restart the robot. The SDK zeroes all motors on stop anyway.
- *  2. Slow loops are written to the robot log and the worst loop time is
- *     shown in telemetry.
- *  3. ODOMETRY FALLBACK. If follower.update() throws, returns an invalid
- *     pose, or is repeatedly slow (Pinpoint I2C fault after a hit), the
- *     TeleOp stops using Pedro and drives the four wheels directly, so the
- *     robot keeps driving. While in fallback:
- *       - the turret is locked to centre and auto aim is off;
- *       - fixed-turret shooting stays available (fixed TPS, no regression);
- *       - corner resets are blocked (the pose is not being tracked).
- *     It probes the Pinpoint every odometryRetryIntervalMs and returns to
- *     Pedro after odometryRecoverCount good updates in a row. The turret
- *     stays centred after recovery until a corner reset re-establishes the
- *     pose; auto aim and regression then come back by themselves.
- *
- * Shooting mode (see updateShootingMode):
- *   NORMAL  = auto aim + lookup-table distance regression. This is the
- *             default whenever the pose is good.
- *   FIXED   = turret locked centre + fixed TPS (RobotConstants.outtakeTps).
- *             Used only when there is no trustworthy distance: odometry
- *             offline (Pinpoint fault), or no pose yet (do a corner reset).
- *             The manual G2 Square / G1 Circle overrides are off by default
- *             (allowManualFixedShooting, allowManualRegressionToggle).
- *
- * Limelight (on the turret): odometry gives the coarse aim; when the goal
- * cluster is visible its bearing corrects the aim (Turret "Vision
- * correction"). With odometry offline or no pose, the turret aims from the
- * camera alone (VISION ONLY) at fixed TPS, and feeding waits until the
- * camera says it's on target. If the Limelight is missing, everything
- * works as before.
- *
- * Shoot on the move (shootOnMoveEnabled, OFF by default): while driving,
- * the turret and the lookup table aim at a "virtual goal", the real goal
- * shifted against the robot's velocity by the ball's time of flight:
- *   virtualGoal = goal - velocity x timeOfFlight(distance)   (iterated)
- * The robot's pose is also predicted shotLatencyS ahead (gate + feeder +
- * servo delay). The Limelight correction is still measured against the
- * real goal, and only while slower than visionMaxSpeedInPerS. Feeding is
- * blocked above maxShootSpeedInPerS. See "Shoot on the move" below.
- *
- * The four drive motor names below match drivetrainConfig in pedro/Constants.java;
- * test the fallback on blocks (see fallbackStrafeSign / fallbackTurnSign).
+
  */
 @Configurable
 @TeleOp(name = "0. Combined TeleOp", group = "Main")
@@ -152,40 +96,13 @@ public class CombinedTeleOp extends OpMode {
     public static double turnDecelPerSecond = 4.0;
     public static double turnAccelPerSecond = 0.0;
 
-    /*
-     * TeleOp only: let the drive motors COAST (FLOAT) at zero power instead of braking.
-     * Constants sets brake for the whole robot, which the autos want (they stop exactly on
-     * their points). In brake mode the motors fight being slowed down, so even a ramped stop
-     * can pitch the robot forward; coast lets the ramp do the slowing. The robot rolls a
-     * little further after the stick is released. Read in INIT. false = leave Constants' setting.
-     */
     public static boolean teleOpDriveCoast = true;
 
-    /*
-     * Stick clean-up (29 Nov 2026).
-     *   turnDeadband: right-stick X below this is treated as zero, so a resting thumb
-     *     doesn't turn the robot or switch the heading lock off.
-     *   snapAngleDeg: if the left stick is within this many degrees of straight forward/back,
-     *     strafe is zeroed (and within this of straight sideways, forward is zeroed), so a
-     *     slightly crooked push still drives straight. 0 = off.
-     */
+
     public static double turnDeadband = 0.08;
     public static double snapAngleDeg = 12.0;
 
-    /*
-     * Heading lock (29 Nov 2026). While the right stick is centred and the robot is being
-     * driven, it holds the heading it had when the driver stopped turning, correcting any
-     * drift (uneven wheels, weight, bumps). Turning the right stick takes over immediately;
-     * the new heading is captured headingLockDelayMs after it is released (so the robot's
-     * own rotation has stopped first).
-     *   headingLockKP: turn power per degree of error (0.02 = 0.2 power at 10 deg).
-     *   headingLockMaxTurn: most turn power the lock may add.
-     *   headingLockToleranceDeg: errors smaller than this are ignored (no buzzing).
-     *   headingLockOnlyWhileDriving: true = only while the left stick is used, so the
-     *     robot doesn't fight being pushed while parked/shooting.
-     *   headingLockSign: if the robot turns AWAY from its heading (spins), set to -1.
-     * Off automatically when odometry is faulted (no heading).
-     */
+
     public static boolean headingLockEnabled = true;
     public static double headingLockKP = 0.02;
     public static double headingLockMaxTurn = 0.35;
@@ -225,21 +142,21 @@ public class CombinedTeleOp extends OpMode {
     public static double tofSec3 = 0.42;
     public static double tofDist4 = 63.0;
     public static double tofSec4 = 0.48;
-    /** Multiplies the lead. Tune this first. */
+    /** Multiplies the lead */
     public static double leadScale = 1.0;
-    /** Predict the robot this far ahead: trigger-to-ball-out delay (gate, feeder, servo). */
-    public static double shotLatencyS = 0.0;            // was 0.10 (27 Nov: no prediction while testing)
-    /** Velocity smoothing per loop (0-1). Lower = smoother but slower to react. */
+
+    public static double shotLatencyS = 0.1;
+
     public static double velocityFilterAlpha = 0.15;    // was 0.35 (smoother speed)
-    /** Below this speed the robot counts as stopped (no lead, no prediction). */
+
     public static double velocityDeadbandInPerS = 6.0;  // was 2.0 (ignore small drift)
-    /** Below this turn rate (deg/s) heading isn't predicted ahead. */
+
     public static double turnDeadbandDegPerS = 30.0;    // was 10.0
-    /** A new burst won't start above this speed. */
+
     public static double maxShootSpeedInPerS = 30.0;
-    /** Limelight frames only update the correction below this speed. */
+
     public static double visionMaxSpeedInPerS = 8.0;
-    /** Virtual-goal iterations (time of flight depends on distance). */
+
     public static int leadIterations = 3;
 
     // ---------------------------------------------------------------------
