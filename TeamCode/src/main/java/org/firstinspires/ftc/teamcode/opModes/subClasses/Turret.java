@@ -1398,6 +1398,20 @@ public class Turret {
      * it cancelled HIGH/LOW_GOAL_ANGLE_TRIM_DEG and the aim moved back by
      * the trim. The trim now applies the same with or without the camera.
      */
+    /**
+     * Field angle (radians, Pedro: 0 = +X, CCW positive) from the turret pivot to whatever
+     * the camera sees at cameraBearingDeg (FTC convention, + = left), using where the turret
+     * servo was last told to be. Only meaningful once the turret has settled. Used to
+     * relocalise the robot from the goal tags (CombinedTeleOp camera relocalisation).
+     * Assumes AIM_GAIN = 1 (the default).
+     */
+    public double cameraFieldAngleRad(double robotHeadingRad, double cameraBearingDeg) {
+        double turretDeg = servoPositionToAngleDeg(lastServoPosition);
+        double deg = turretDeg + cameraBearingDeg + finiteOr(cameraYawOffsetDeg, 0.0)
+                + TURRET_ZERO_OFFSET_DEG;
+        return normalizeRadians(robotHeadingRad + Math.toRadians(deg));
+    }
+
     private double visionAimOffsetDeg() {
 
         return finiteOr(cameraYawOffsetDeg, 0.0) + activeAngleTrimDeg();

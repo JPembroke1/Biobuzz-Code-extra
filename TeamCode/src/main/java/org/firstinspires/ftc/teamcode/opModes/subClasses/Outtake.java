@@ -145,6 +145,8 @@ public class Outtake {
     public static double LUT_DIST_6 = 57.0;
     public static double LUT_DIST_7 = 0.0;
 
+    // Back to the original values (30 Nov 2026): the first ball is now handled by the
+    // first-ball reduction below instead of lowering every ball.
     public static double LUT_TPS_1 = 1880.0;  // NEW, estimated
     public static double LUT_TPS_2 = 1925.0;  // NEW, estimated
     public static double LUT_TPS_3 = 1970.0;
@@ -152,6 +154,22 @@ public class Outtake {
     public static double LUT_TPS_5 = 2065.0;
     public static double LUT_TPS_6 = 2110.0;
     public static double LUT_TPS_7 = 0.0;
+
+    /*
+     * First-ball reduction (30 Nov 2026). The first ball of each volley was going long: it gets
+     * the flywheel's full energy, while balls 2-4 leave after the speed has dipped. So while
+     * the shooter waits to fire, its target is held firstBallTpsReduction lower; as soon as the
+     * first ball goes through (the flywheel speed dips more than firstBallDipFraction below
+     * that target with the feeder on, or firstBallMaxSeconds after the feeder starts), the
+     * target goes back to the full lookup-table / set speed for balls 2-4. It re-arms once the
+     * feeder has been off for firstBallRearmSeconds (the next volley).
+     * Only active in OpModes that call setFirstBallReductionEnabled(true) (the TeleOp); the
+     * autos keep their tuned per-shot speeds. firstBallTpsReduction = 0 = off.
+     */
+    public static double firstBallTpsReduction = 0.025;
+    public static double firstBallDipFraction = 0.015;
+    public static double firstBallMaxSeconds = 0.5;
+    public static double firstBallRearmSeconds = 0.3;
 
     public static double LUT_HOOD_1 = 0.70;   // NEW, close-shot hood angle (test)
     public static double LUT_HOOD_2 = 0.70;   // NEW, close-shot hood angle (test)
@@ -665,9 +683,66 @@ public class Outtake {
     }
 
     /** Updates shot selection, voltage, shooter control and hood only. */
+    // First-ball reduction state (instance: only OpModes that enable it use it)
+    private boolean firstBallModeEnabled = false;
+    private boolean firstBallArmed = true;
+    private long feederOnSinceNs = 0L;
+    private long feederOffSinceNs = 0L;
+    private double fullTargetTPS = 0.0;
+
+    /** Turns the first-ball reduction on for this OpMode (TeleOp). Off by default. */
+    public void setFirstBallReductionEnabled(boolean enabled) {
+        firstBallModeEnabled = enabled;
+        firstBallArmed = true;
+        feederOnSinceNs = 0L;
+        feederOffSinceNs = 0L;
+    }
+
+    /** True while the next ball will be fired at the reduced speed. */
+    public boolean isFirstBallReduced() {
+        return firstBallModeEnabled && firstBallArmed && firstBallTpsReduction > 0.0;
+    }
+
+    /** Target before the first-ball reduction (the lookup-table / set speed). */
+    public double getFullTargetTPS() {
+        return fullTargetTPS;
+    }
+
+    /** After the normal target is set: lower it for the first ball of a volley. */
+    private void applyFirstBallReduction() {
+        fullTargetTPS = shooter.targetTPS;
+        if (!firstBallModeEnabled || fullTargetTPS <= 0.0) {
+            firstBallArmed = true;
+            return;
+        }
+        long now = System.nanoTime();
+        boolean feeding = feederRequested > 0.0;
+        double reduction = Double.isFinite(firstBallTpsReduction)
+                ? clamp(firstBallTpsReduction, 0.0, 0.2) : 0.0;
+        double reducedTarget = fullTargetTPS * (1.0 - reduction);
+
+        if (feeding) {
+            feederOffSinceNs = 0L;
+            if (feederOnSinceNs == 0L) feederOnSinceNs = now;
+            if (firstBallArmed) {
+                boolean dipped = shooter.primed && Double.isFinite(shooter.rawTPS)
+                        && shooter.rawTPS < reducedTarget * (1.0 - Math.abs(firstBallDipFraction));
+                boolean timedOut = (now - feederOnSinceNs) / 1e9 >= firstBallMaxSeconds;
+                if (dipped || timedOut) firstBallArmed = false;   // first ball has gone
+            }
+        } else {
+            feederOnSinceNs = 0L;
+            if (feederOffSinceNs == 0L) feederOffSinceNs = now;
+            if ((now - feederOffSinceNs) / 1e9 >= firstBallRearmSeconds) firstBallArmed = true;
+        }
+
+        if (firstBallArmed && reduction > 0.0) shooter.setTargetTPS(reducedTarget);
+    }
+
     public void updateShooter() {
         if (shooter == null) return;
         updateShotTargets();
+        applyFirstBallReduction();
         updateVoltageScale();
         shooter.update(kF, kP, voltageScale, VELOCITY_FILTER_ALPHA);
         updateFeedLinkSpeed();

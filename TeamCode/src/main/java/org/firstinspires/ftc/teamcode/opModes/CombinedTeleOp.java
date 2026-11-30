@@ -26,7 +26,73 @@ import org.firstinspires.ftc.teamcode.pedro.Constants;
 
 import java.util.List;
 
-
+/**
+ * Combined TeleOp, Pinpoint-only turret aiming (no camera).
+ *
+ * Goal naming: the "upper" and "lower" goals here are the two goals at
+ * different field Y positions. In Turret they map to the per-goal angle
+ * trims:
+ *
+ *   UPPER goal -> Turret.HIGH_GOAL_ANGLE_TRIM_DEG
+ *   LOWER goal -> Turret.LOW_GOAL_ANGLE_TRIM_DEG
+ *
+ * The goal coordinates themselves are the RED_ UPPER/LOWER fields in this
+ * class; blue uses the same ones (blueUsesRedField, the field plays the same
+ * from either side). The Turret's own RED_LOW_GOAL_X/Y style coordinate
+ * fields are not used by this TeleOp.
+ *
+ * Feeding: the safety checks (shooter on, aim, regression, at speed) are
+ * made once when the right trigger starts a burst. While the trigger stays
+ * held the burst keeps going, so the flywheel dipping after each ball does
+ * not stop and restart the feed. Set checkOnlyAtBurstStart = false to
+ * go back to checking every loop.
+ *
+ * Robustness (disconnect investigation):
+ *  1. stop() does not call follower.update(). That reads the Pinpoint over
+ *     I2C and can block stop() if the bus has faulted, which makes the SDK
+ *     restart the robot. The SDK zeroes all motors on stop anyway.
+ *  2. Slow loops are written to the robot log and the worst loop time is
+ *     shown in telemetry.
+ *  3. ODOMETRY FALLBACK. If follower.update() throws, returns an invalid
+ *     pose, or is repeatedly slow (Pinpoint I2C fault after a hit), the
+ *     TeleOp stops using Pedro and drives the four wheels directly, so the
+ *     robot keeps driving. While in fallback:
+ *       - the turret is locked to centre and auto aim is off;
+ *       - fixed-turret shooting stays available (fixed TPS, no regression);
+ *       - corner resets are blocked (the pose is not being tracked).
+ *     It probes the Pinpoint every odometryRetryIntervalMs and returns to
+ *     Pedro after odometryRecoverCount good updates in a row. The turret
+ *     stays centred after recovery until a corner reset re-establishes the
+ *     pose; auto aim and regression then come back by themselves.
+ *
+ * Shooting mode (see updateShootingMode):
+ *   NORMAL  = auto aim + lookup-table distance regression. This is the
+ *             default whenever the pose is good.
+ *   FIXED   = turret locked centre + fixed TPS (RobotConstants.outtakeTps).
+ *             Used only when there is no trustworthy distance: odometry
+ *             offline (Pinpoint fault), or no pose yet (do a corner reset).
+ *             The manual G2 Square / G1 Circle overrides are off by default
+ *             (allowManualFixedShooting, allowManualRegressionToggle).
+ *
+ * Limelight (on the turret): odometry gives the coarse aim; when the goal
+ * cluster is visible its bearing corrects the aim (Turret "Vision
+ * correction"). With odometry offline or no pose, the turret aims from the
+ * camera alone (VISION ONLY) at fixed TPS, and feeding waits until the
+ * camera says it's on target. If the Limelight is missing, everything
+ * works as before.
+ *
+ * Shoot on the move (shootOnMoveEnabled, OFF by default): while driving,
+ * the turret and the lookup table aim at a "virtual goal", the real goal
+ * shifted against the robot's velocity by the ball's time of flight:
+ *   virtualGoal = goal - velocity x timeOfFlight(distance)   (iterated)
+ * The robot's pose is also predicted shotLatencyS ahead (gate + feeder +
+ * servo delay). The Limelight correction is still measured against the
+ * real goal, and only while slower than visionMaxSpeedInPerS. Feeding is
+ * blocked above maxShootSpeedInPerS. See "Shoot on the move" below.
+ *
+ * The four drive motor names below match drivetrainConfig in pedro/Constants.java;
+ * test the fallback on blocks (see fallbackStrafeSign / fallbackTurnSign).
+ */
 @Configurable
 @TeleOp(name = "0. Combined TeleOp", group = "Main")
 public class CombinedTeleOp extends OpMode {
@@ -40,7 +106,13 @@ public class CombinedTeleOp extends OpMode {
     public static double RED_LOWER_GOAL_Y = 70.00;
     public static double RED_UPPER_GOAL_X = 59.06;
     public static double RED_UPPER_GOAL_Y = 94.81;
-
+    /*
+     * The field plays exactly the same from either side, and the blue autos run in red
+     * coordinates (same poses, same turret presets). true = blue uses the RED goal
+     * coordinates, resets and headings too, so the pose handed over from a blue auto
+     * matches. The alliance then only picks the Limelight tag set. The BLUE_ values
+     * below are only used when this is false.
+     */
     public static boolean blueUsesRedField = true;
 
     public static double BLUE_LOWER_GOAL_X = 80;
@@ -64,22 +136,73 @@ public class CombinedTeleOp extends OpMode {
     public static double FORWARD_SIGN = -1.0;
     public static double STRAFE_SIGN = -1.0;
     public static double TURN_SIGN = -1.0;
-    public static boolean CUBIC_STRAFE_TURN = true;
+    /*
+     * Stick response curves (30 Nov 2026). Cubed = gentle near the centre, full speed at full
+     * stick (half stick gives 1/8 power instead of 1/2), for fine aiming of the robot.
+     *   cubicTurn:   right stick (turning). ON: turning was too twitchy.
+     *   cubicStrafe: left stick sideways. Off (as before).
+     *   turnSpeedScale: top turning speed as a fraction of driveSpeed (1.0 = as before).
+     */
+    public static boolean cubicTurn = false;     // 30 Nov 2026: off
+    public static boolean cubicStrafe = false;   // 30 Nov 2026: off
+    public static double turnSpeedScale = 0.7;   // 30 Nov 2026: top turning speed 70%
 
-    public static boolean driveRampEnabled = true;
+    /*
+     * Temporary: show a "Turn" line in the competition telemetry with the right stick, the
+     * curved value and the turn power actually sent (after the ramp and heading lock).
+     * Switch off once turning feels right.
+     */
+    public static boolean showTurnDebug = false;
+
+    /*
+     * Drive ramping (28 Nov 2026), so the robot doesn't tip when the driver lets go of the
+     * stick. Slowing down (stick released, eased off or reversed) is limited to
+     * driveDecelPerSecond: power units per second, so 2.5 = full speed to stopped in 0.4 s.
+     * Speeding up uses driveAccelPerSecond (0 = no limit, instant response as before).
+     * Turning has its own, gentler-to-tune limits. driveRampEnabled = false = old behaviour.
+     * If it still tips, lower driveDecelPerSecond; if it feels like it slides on, raise it.
+     */
+    public static boolean driveRampEnabled = false;   // 30 Nov 2026: rolled back
     public static double driveDecelPerSecond = 2.5;
     public static double driveAccelPerSecond = 0.0;
     public static double turnDecelPerSecond = 4.0;
     public static double turnAccelPerSecond = 0.0;
 
+    /*
+     * TeleOp only: let the drive motors COAST (FLOAT) at zero power instead of braking.
+     * Constants sets brake for the whole robot, which the autos want (they stop exactly on
+     * their points). In brake mode the motors fight being slowed down, so even a ramped stop
+     * can pitch the robot forward; coast lets the ramp do the slowing. The robot rolls a
+     * little further after the stick is released. Read in INIT. false = leave Constants' setting.
+     */
+    public static boolean teleOpDriveCoast = false;   // 30 Nov 2026: brake back on (ramp still softens stops)
 
-    public static boolean teleOpDriveCoast = true;
+    /*
+     * Stick clean-up (29 Nov 2026).
+     *   turnDeadband: right-stick X below this is treated as zero, so a resting thumb
+     *     doesn't turn the robot or switch the heading lock off.
+     *   snapAngleDeg: if the left stick is within this many degrees of straight forward/back,
+     *     strafe is zeroed (and within this of straight sideways, forward is zeroed), so a
+     *     slightly crooked push still drives straight. 0 = off.
+     */
+    public static double turnDeadband = 0.0;    // 30 Nov 2026: rolled back (was 0.08)
+    public static double snapAngleDeg = 0.0;    // 30 Nov 2026: rolled back (was 12)
 
-    public static double turnDeadband = 0.08;
-    public static double snapAngleDeg = 12.0;
-
-
-    public static boolean headingLockEnabled = true;
+    /*
+     * Heading lock (29 Nov 2026). While the right stick is centred and the robot is being
+     * driven, it holds the heading it had when the driver stopped turning, correcting any
+     * drift (uneven wheels, weight, bumps). Turning the right stick takes over immediately;
+     * the new heading is captured headingLockDelayMs after it is released (so the robot's
+     * own rotation has stopped first).
+     *   headingLockKP: turn power per degree of error (0.02 = 0.2 power at 10 deg).
+     *   headingLockMaxTurn: most turn power the lock may add.
+     *   headingLockToleranceDeg: errors smaller than this are ignored (no buzzing).
+     *   headingLockOnlyWhileDriving: true = only while the left stick is used, so the
+     *     robot doesn't fight being pushed while parked/shooting.
+     *   headingLockSign: if the robot turns AWAY from its heading (spins), set to -1.
+     * Off automatically when odometry is faulted (no heading).
+     */
+    public static boolean headingLockEnabled = false;   // 30 Nov 2026: rolled back
     public static double headingLockKP = 0.02;
     public static double headingLockMaxTurn = 0.35;
     public static double headingLockToleranceDeg = 0.75;
@@ -88,14 +211,42 @@ public class CombinedTeleOp extends OpMode {
     public static double headingLockDriveThreshold = 0.05;
     public static double headingLockSign = 1.0;
 
+    /*
+     * Telemetry. false = competition view: only what the drivers need, warnings only when
+     * something is wrong. true = the full tuning view (everything, as before).
+     */
+    /*
+     * Shooting feed speed (30 Nov 2026, same as hiveTipRed). feederShootPower = feeder motor
+     * power while shooting (Outtake.feederPower 0.9 is not used here any more);
+     * intakeShootFeedScale scales RobotConstants.frontFeedSpeed/backFeedSpeed while shooting.
+     * 0.9 and 1.0 = the old, faster feed.
+     */
+    public static double feederShootPower = 0.75;   // 30 Nov: 0.50 -> 0.75
+    public static double intakeShootFeedScale = 0.60;
 
-    public static boolean detailedTelemetry = false;
+    public static boolean detailedTelemetry = true;   // 30 Nov 2026: on for tuning; set false for competition
 
     public static boolean ALLOW_FIXED_TURRET_FEED = true;
 
-
-    public static boolean shootOnMoveEnabled = true;
-
+    // ---------------------------------------------------------------------
+    // Shoot on the move (26 Nov 2026). OFF (27 Nov 2026, turret erratic): set true in Panels to test.
+    //
+    // Time of flight (seconds) at four turret-to-goal distances (inches).
+    // THESE ARE PLACEHOLDERS: film shots in slow motion at each distance,
+    // count frames from the ball leaving to reaching the goal, divide by the
+    // frame rate (e.g. 240 fps), and put the real numbers here. Distances
+    // must increase from 1 to 4. Outside the table the end value is used.
+    //
+    // Tuning order: strafe sideways past the goal at one distance and
+    // adjust leadScale until moving shots land (1.0 = trust the table);
+    // then drive straight toward/away and check range (LUT distance).
+    // ---------------------------------------------------------------------
+    public static boolean shootOnMoveEnabled = true;   // 29 Nov 2026: back on with calmer filtering + measured flight times
+    // 29 Nov 2026: from the fast-auto video (30 fps, +/-0.03 s). Measured about 0.50 s at
+    // ~30 in, 0.55-0.60 s at ~50 in and 0.45-0.50 s at ~62 in: the high lob makes flight time
+    // nearly flat with distance (it's set mostly by how high the ball goes). Placeholders
+    // were 0.30 / 0.36 / 0.42 / 0.48. Re-measure with a 240 fps phone video if shoot on the
+    // move goes back on.
     public static double tofDist1 = 27.0;
     public static double tofSec1 = 0.48;
     public static double tofDist2 = 39.0;
@@ -113,37 +264,86 @@ public class CombinedTeleOp extends OpMode {
      */
     public static double leadScale = 0.85;
     /** Predict the robot this far ahead: trigger-to-ball-out delay (gate, feeder, servo). */
-    public static double shotLatencyS = 0.0;
-    public static double velocityFilterAlpha = 0.15;
+    public static double shotLatencyS = 0.0;            // was 0.10 (27 Nov: no prediction while testing)
+    /** Velocity smoothing per loop (0-1). Lower = smoother but slower to react. */
+    public static double velocityFilterAlpha = 0.15;    // was 0.35 (smoother speed)
+    /** Below this speed the robot counts as stopped (no lead, no prediction). */
     public static double velocityDeadbandInPerS = 6.0;  // was 2.0 (ignore small drift)
-
+    /** Below this turn rate (deg/s) heading isn't predicted ahead. */
     public static double turnDeadbandDegPerS = 30.0;    // was 10.0
-
+    /** A new burst won't start above this speed. */
     public static double maxShootSpeedInPerS = 30.0;
-
+    /** Limelight frames only update the correction below this speed. */
     public static double visionMaxSpeedInPerS = 8.0;
-
+    /** Virtual-goal iterations (time of flight depends on distance). */
     public static int leadIterations = 3;
 
+    // ---------------------------------------------------------------------
+    // Distance check (28 Nov 2026): LOGGING ONLY, changes nothing.
+    // Shows the odometry distance to the goal next to the Limelight's range
+    // to the goal cluster, so we can see how they compare (and how far the
+    // Pinpoint drifts after a hit) before letting the camera set the shooter
+    // speed. Also written to the robot log every distanceLogIntervalMs while
+    // the robot is nearly still and the cluster is in view, and at the start
+    // of every burst. Search the log for "DistCheck".
+    // ---------------------------------------------------------------------
     public static boolean distanceCheckLogging = true;
     public static double distanceLogIntervalMs = 500.0;
-
+    /** Only the periodic log lines: robot must be slower than this. */
     public static double distanceLogMaxSpeedInPerS = 3.0;
-
+    /** Smoothing for the Limelight range (0-1). */
     public static double limelightRangeAlpha = 0.3;
 
+    /*
+     * Shot distance source (29 Nov 2026). Which distance feeds the lookup table:
+     *   ODOMETRY               = as before (Pinpoint pose to the goal).
+     *   LIMELIGHT_WHEN_VISIBLE = the Limelight range, corrected into the lookup table's
+     *                            "odometry" distance, whenever it is trustworthy (fresh,
+     *                            at least llMinTags tags, robot slower than
+     *                            llMaxSpeedInPerS); odometry otherwise.
+     * Correction: distance used = llDistanceScale * Limelight range + llDistanceOffsetIn.
+     * Get both numbers from the DistCheck log with fit_distcheck.py, THEN switch this on.
+     * Switching between sources blends over distanceBlendMs so the flywheel target
+     * doesn't jump. If the two disagree by more than llDisagreeWarnIn, telemetry warns
+     * (usually the odometry has drifted after contact: corner reset).
+     */
     public enum DistanceSource { ODOMETRY, LIMELIGHT_WHEN_VISIBLE }
     public static DistanceSource distanceSource = DistanceSource.ODOMETRY;
-    public static double llDistanceScale = 1.0;
-    public static double llDistanceOffsetIn = 0.0;
+    // 30 Nov 2026: fitted from 4 readings (odo 27.0/38.6/46.4/66.5 vs LL 49.1/58.6/61.9/75.0),
+    // typical error 1.2 in, worst 2.1 in (at 38.6)
+    public static double llDistanceScale = 1.546;
+    public static double llDistanceOffsetIn = -49.9;
     public static int llMinTags = 2;
     public static double llMaxSpeedInPerS = 15.0;
     public static double distanceBlendMs = 300.0;
     public static double llDisagreeWarnIn = 6.0;
 
+    /*
+     * Camera relocalisation (30 Nov 2026). When the robot is still and the camera sees the
+     * goal cell's tags, the robot's POSITION is worked out from them and the odometry pose is
+     * nudged toward it (heading stays the Pinpoint's):
+     *   direction to the goal  = robot heading + turret angle + camera bearing (+ camera yaw)
+     *   distance to the goal   = corrected Limelight distance (llDistanceScale/OffsetIn fit)
+     *   turret pivot           = upper goal point - distance along that direction
+     *   robot                  = pivot - turret offset
+     * Only when: robot slower than relocMaxSpeedInPerS, turning slower than
+     * relocMaxTurnDegPerS, turret settled, at least relocMinTags goal tags, a NEW camera frame.
+     * Each frame moves the pose relocGain of the way (smooth, no jumps). Corrections bigger
+     * than relocMaxJumpIn are treated as a bad reading and ignored; smaller than
+     * relocMinCorrectionIn are left alone. Every applied correction is written to the robot
+     * log ("Reloc"). Accuracy is that of the distance fit (~1-2 in).
+     */
+    public static boolean cameraRelocEnabled = true;
+    public static int relocMinTags = 3;
+    public static double relocMaxSpeedInPerS = 3.0;
+    public static double relocMaxTurnDegPerS = 10.0;
+    public static double relocGain = 0.2;
+    public static double relocMaxJumpIn = 18.0;
+    public static double relocMinCorrectionIn = 0.5;
 
+    /** Use the Limelight for aiming. Off = odometry-only aim, as before. */
     public static boolean visionEnabled = true;
-
+    /** With odometry offline or no pose, aim from the camera instead of locking centre. */
     public static boolean visionOnlyWhenNoPose = true;
     public static boolean FIXED_TURRET_BYPASSES_REGRESSION = true;
 
@@ -152,10 +352,27 @@ public class CombinedTeleOp extends OpMode {
      */
     public static boolean REGRESSION_ON_AT_START = true;
 
+    /*
+     * Manual overrides. Both false = the robot always uses auto aim +
+     * regression, and only drops to fixed turret + fixed TPS by itself
+     * when odometry is offline or the pose is not set.
+     *   allowManualFixedShooting:    G2 Square forces fixed shooting,
+     *                                G1 Square returns to auto.
+     *   allowManualRegressionToggle: G1 Circle turns regression off/on.
+     */
     public static boolean allowManualFixedShooting = false;
     public static boolean allowManualRegressionToggle = false;
 
-static double gateOpenDelayS = 0.10;
+    /*
+     * Feeding.
+     * gateOpenDelayS: time for the gate servo to open before the feeder
+     * and intake push balls through. Real seconds, so it no longer depends
+     * on loop speed. Tune this down until balls start catching the gate.
+     * checkOnlyAtBurstStart: see class comment.
+     */
+    // 0.15 -> 0.10 (24 Nov 2026): logs showed every normal shot waiting ~185 ms
+    // on the gate. Lower to 0.08 if balls don't catch; raise if they do.
+    public static double gateOpenDelayS = 0.10;
     public static boolean checkOnlyAtBurstStart = true;
 
     /*
@@ -164,21 +381,61 @@ static double gateOpenDelayS = 0.10;
      */
     public static boolean requireAimReady = false;
 
+    /*
+     * Auto spin-up: the intake sensor watches the dedicated fourth-ball
+     * spot. When a ball is confirmed there (held for
+     * Intake.ballConfirmDelaySeconds) the robot is full, so the shooter
+     * turns on by itself once RB (collect) is released, provided the spot
+     * is still full. Fires once each time that spot fills.
+     */
     public static boolean autoSpinUpEnabled = true;
 
+    /*
+     * false (default): auto spin-up only arms once the fourth-ball sensor has
+     * been seen EMPTY at least once after Start, so a sensor that reads
+     * "full" at start-up (or a ball already sitting there) cannot turn the
+     * shooter on by itself. The drivers use G1 Cross if they start loaded.
+     * true: old behaviour, a robot that starts full spins up straight away.
+     */
     public static boolean spinUpIfFullAtStart = false;
 
+    /*
+     * Flywheel idle (24 Nov 2026). Logs showed shots waiting 0.5-2.5 s
+     * because collecting (RB) turned the shooter off and it had to spin up
+     * from rest. Now collecting drops the flywheel to an IDLE speed instead,
+     * and it keeps idling until G1 Triangle turns it fully off. Pulling RT
+     * while idle (or off) brings it straight up to full speed.
+     *   shooterOffWhileCollecting = true  -> old behaviour (off while RB held)
+     *   collectIdleFraction: idle speed as a fraction of the shot speed
+     *                        (0.7 = 70%; 1.0 = stay at full speed)
+     *   triggerStartsShooter: RT spins the shooter up if it isn't at full
+     */
     public static boolean shooterOffWhileCollecting = false;
     public static double collectIdleFraction = 0.7;
     public static boolean triggerStartsShooter = true;
 
-
+    // Telemetry is built and sent at most this often (ms). Saves loop time.
     public static double telemetryIntervalMs = 100.0;
 
-
+    /*
+     * Diagnostics. Any loop slower than slowLoopWarnMs is written to the
+     * robot log as a warning.
+     */
     public static double slowLoopWarnMs = 100.0;
 
-
+    /*
+     * Odometry fallback.
+     *
+     * Motor names MUST match drivetrainConfig in pedro/Constants.java
+     * (frontLeftName, frontRightName, backLeftName, backRightName). Pedro's
+     * Mecanum has already set each motor's direction from that config, and
+     * hardwareMap hands back the same motor objects, so no direction
+     * settings are needed here.
+     *
+     * If the robot strafes or turns the wrong way in fallback (test with the
+     * wheels off the ground by setting forceFallbackDrive = true), flip
+     * fallbackStrafeSign or fallbackTurnSign to -1.
+     */
     public static boolean fallbackDriveEnabled = true;
     public static boolean forceFallbackDrive = false;   // testing only
     public static String frontLeftName = "frontLeft";
@@ -200,10 +457,26 @@ static double gateOpenDelayS = 0.10;
     // good updates in a row needed to switch back to Pedro
     public static int odometryRecoverCount = 5;
 
-
+    /*
+     * Controller feedback for the drive team (both gamepads):
+     *   light bar RED    = odometry offline, turret locked centre
+     *   light bar YELLOW = odometry OK but pose not set: do a corner reset
+     *                      (fixed turret + fixed TPS until then)
+     *   light bar GREEN  = pose good: auto aim + regression active
+     *   long rumble      = odometry just dropped out
+     *   two short blips  = odometry back
+     * Light bar works on PS4/PS5 controllers; rumble on most controllers.
+     */
     public static boolean controllerFeedback = true;
 
-
+    /*
+     * Driver cues on G1 (29 Nov 2026), so the drivers don't need to read telemetry. Each is
+     * a different feel from the odometry rumbles above:
+     *   right-side pulse          = shooter just reached READY
+     *   left-side pulse           = 4th ball slot just became FULL
+     *   strong buzz, repeating    = firing held but the turret is AT LIMIT (turn the robot)
+     *   four blips, BOTH pads     = endgameWarnSecondsLeft of TeleOp left
+     */
     public static boolean rumbleOnReady = true;
     public static boolean rumbleOnFull = true;
     public static boolean rumbleOnAimLimit = true;
@@ -212,7 +485,11 @@ static double gateOpenDelayS = 0.10;
     public static double teleOpLengthSeconds = 120.0;
     public static double endgameWarnSecondsLeft = 20.0;
 
- 
+    /*
+     * Low battery warning: "!! LOW BATTERY" when the (filtered) battery voltage has been
+     * below lowBatteryVolts for lowBatteryHoldMs. Uses the Outtake's voltage reading, so
+     * it adds no hardware reads. Short sags while the shooter spins up are ignored.
+     */
     public static double lowBatteryVolts = 11.8;
     public static double lowBatteryHoldMs = 1000.0;
 
@@ -280,6 +557,14 @@ static double gateOpenDelayS = 0.10;
     private long lastShotDistanceNs = 0L;
     private boolean llUsable = false;
     private double llCorrectedIn = Double.NaN;
+
+    // Camera relocalisation state
+    private double lastGoalBearingDeg = Double.NaN;
+    private long lastGoalFrameId = -1L;
+    private long lastRelocFrameId = -1L;
+    private int relocAppliedCount = 0;
+    private String relocStatus = "OFF";
+    private double relocLastDx = 0.0, relocLastDy = 0.0;
     private final ElapsedTime distanceLogTimer = new ElapsedTime();
     private boolean previousBurstActive;
 
@@ -396,6 +681,7 @@ static double gateOpenDelayS = 0.10;
         robotSettings = new RobotSettings();
         intake.init(hardwareMap);
         outtake.init(hardwareMap);
+        outtake.setFirstBallReductionEnabled(true);   // first ball of a volley slightly slower
         turret.init(hardwareMap);
         initLimelight();
         flower.init(hardwareMap);
@@ -550,6 +836,7 @@ static double gateOpenDelayS = 0.10;
         handleTurretModeControls();
         updateShootingMode();
         updateVision();
+        updateCameraReloc(currentPose);
         updateDistanceCheck(currentPose);
         if (autoAimMode) updateTurretAim(currentPose);
         else if (canAimVisionOnly()) aimVisionOnly();
@@ -791,8 +1078,10 @@ static double gateOpenDelayS = 0.10;
             setGate(true);
 
             if (gateTimer.seconds() >= gateOpenDelayS) {
-                intake.intake(RobotConstants.frontFeedSpeed, RobotConstants.backFeedSpeed);
-                outtake.setFeederOn(true);
+                double intakeScale = Math.max(0.0, Math.min(1.0, intakeShootFeedScale));
+                intake.intake(RobotConstants.frontFeedSpeed * intakeScale,
+                        RobotConstants.backFeedSpeed * intakeScale);
+                outtake.shooterPower(Math.max(0.0, Math.min(1.0, feederShootPower)));
                 feederPermitted = true;
             } else {
                 intake.stopIntake();
@@ -1210,6 +1499,8 @@ static double gateOpenDelayS = 0.10;
             if (d != null) {
                 turret.setVisionMeasurement(true, d.bearing, limelightCam.getFrameId());
                 recordLimelightRange(d.range, d.tagCount);
+                lastGoalBearingDeg = d.bearing;
+                lastGoalFrameId = limelightCam.getFrameId();
             } else {
                 turret.clearVisionMeasurement();
             }
@@ -1262,6 +1553,74 @@ static double gateOpenDelayS = 0.10;
                 && (System.nanoTime() - llLastSeenNs) / 1e6 <= 300.0;
     }
 
+    /**
+     * Camera relocalisation: see cameraRelocEnabled. Nudges the follower's position toward
+     * the position implied by the goal tags; heading is left alone.
+     */
+    private void updateCameraReloc(Pose pose) {
+        if (!cameraRelocEnabled) { relocStatus = "OFF"; return; }
+        if (!visionAvailable || !visionEnabled) { relocStatus = "NO LIMELIGHT"; return; }
+        if (odometryFaulted || !poseEstablished || !validPose(pose)) {
+            relocStatus = "NO POSE"; return;
+        }
+        if (lastGoalFrameId == lastRelocFrameId || !limelightRangeFresh()
+                || !Double.isFinite(lastGoalBearingDeg)) {
+            if (!limelightRangeFresh()) relocStatus = "NO GOAL TAGS";
+            return;
+        }
+        if (llTagCount < Math.max(1, relocMinTags)) {
+            relocStatus = String.format("ONLY %d TAGS", llTagCount); return;
+        }
+        if (robotSpeed > relocMaxSpeedInPerS
+                || Math.abs(Math.toDegrees(omega)) > relocMaxTurnDegPerS) {
+            relocStatus = "MOVING"; return;
+        }
+        if (!turret.isTurretSettled()) { relocStatus = "TURRET MOVING"; return; }
+
+        double d = correctedLimelightDistance();
+        if (!Double.isFinite(d) || d <= 0.0) { relocStatus = "BAD DISTANCE"; return; }
+        lastRelocFrameId = lastGoalFrameId;
+
+        // The goal cell the camera aims at is the upper goal (same frame for blue when
+        // blueUsesRedField)
+        boolean redGeometry = activeAlliance == PoseStorage.Alliance.RED || blueUsesRedField;
+        double gx = redGeometry ? RED_UPPER_GOAL_X : BLUE_UPPER_GOAL_X;
+        double gy = redGeometry ? RED_UPPER_GOAL_Y : BLUE_UPPER_GOAL_Y;
+
+        double h = pose.heading();
+        double dir = turret.cameraFieldAngleRad(h, lastGoalBearingDeg);
+        double pivotX = gx - d * Math.cos(dir);
+        double pivotY = gy - d * Math.sin(dir);
+        double camX = pivotX - (Turret.TURRET_OFFSET_X_IN * Math.cos(h)
+                - Turret.TURRET_OFFSET_Y_IN * Math.sin(h));
+        double camY = pivotY - (Turret.TURRET_OFFSET_X_IN * Math.sin(h)
+                + Turret.TURRET_OFFSET_Y_IN * Math.cos(h));
+
+        double dx = camX - pose.x();
+        double dy = camY - pose.y();
+        double err = Math.hypot(dx, dy);
+        if (!Double.isFinite(err)) { relocStatus = "BAD DISTANCE"; return; }
+        if (err > relocMaxJumpIn) {
+            relocStatus = String.format("REJECTED %.1f in", err); return;
+        }
+        if (err < relocMinCorrectionIn) {
+            relocStatus = String.format("AGREES (%.1f in)", err); return;
+        }
+
+        double g = Math.max(0.0, Math.min(1.0, relocGain));
+        Pose nudged = new Pose(pose.x() + g * dx, pose.y() + g * dy, h);
+        follower.setPose(nudged);
+        PoseStorage.setPose(nudged);
+        relocAppliedCount++;
+        relocLastDx = dx;
+        relocLastDy = dy;
+        relocStatus = String.format("CORRECTING %.1f in", err);
+        RobotLog.ii(logTag, "Reloc odo (%.1f, %.1f) cam (%.1f, %.1f) err %.1f in | LL %.1f -> %.1f in"
+                        + " | bearing %.1f | turret %.1f | %d tags",
+                pose.x(), pose.y(), camX, camY, err, llRangeSmoothedIn, d, lastGoalBearingDeg,
+                Turret.lastFinalAngleDeg, llTagCount);
+    }
+
     /** Limelight range converted into the lookup table's (odometry) distance. */
     private double correctedLimelightDistance() {
         if (!Double.isFinite(llRangeSmoothedIn)) return Double.NaN;
@@ -1278,6 +1637,7 @@ static double gateOpenDelayS = 0.10;
     private void updateShotDistance() {
         llCorrectedIn = correctedLimelightDistance();
         llUsable = distanceSource == DistanceSource.LIMELIGHT_WHEN_VISIBLE
+                && upperGoalSelected   // the camera's cell (and the fit) is the upper goal
                 && limelightRangeFresh()
                 && llTagCount >= Math.max(1, llMinTags)
                 && robotSpeed <= llMaxSpeedInPerS
@@ -1311,6 +1671,7 @@ static double gateOpenDelayS = 0.10;
     private boolean distancesDisagree() {
         // Only once the correction is in use (before fitting, the raw numbers differ anyway)
         return distanceSource == DistanceSource.LIMELIGHT_WHEN_VISIBLE
+                && upperGoalSelected
                 && limelightRangeFresh() && Double.isFinite(odoDistanceIn)
                 && Double.isFinite(llCorrectedIn)
                 && Math.abs(llCorrectedIn - odoDistanceIn) > llDisagreeWarnIn;
@@ -1655,6 +2016,9 @@ static double gateOpenDelayS = 0.10;
         return correction;
     }
 
+    // Turn debug values (showTurnDebug)
+    private double dbgTurnStick, dbgTurnCurved, dbgTurnSent, dbgTurnLock;
+
     private void driveRobot() {
         double forwardInput = gamepad1.left_stick_y;
         double strafeInput = gamepad1.left_stick_x;
@@ -1673,13 +2037,13 @@ static double gateOpenDelayS = 0.10;
         boolean turnStickActive = turnInput != 0.0;
         boolean driving = stickMag > headingLockDriveThreshold;
 
-        if (CUBIC_STRAFE_TURN) {
-            strafeInput = strafeInput * strafeInput * strafeInput;
-            turnInput = turnInput * turnInput * turnInput;
-        }
+        dbgTurnStick = gamepad1.right_stick_x;
+        if (cubicStrafe) strafeInput = strafeInput * strafeInput * strafeInput;
+        if (cubicTurn) turnInput = turnInput * turnInput * turnInput;
+        dbgTurnCurved = turnInput;
         double forward = FORWARD_SIGN * forwardInput * RobotConstants.driveSpeed;
         double strafe = STRAFE_SIGN * strafeInput * RobotConstants.driveSpeed;
-        double turn = TURN_SIGN * turnInput * RobotConstants.driveSpeed;
+        double turn = TURN_SIGN * turnInput * RobotConstants.driveSpeed * turnSpeedScale;
         boolean resetHeld = gamepad2.dpad_down || gamepad2.dpad_up;
         if (resetHeld) forward = strafe = turn = 0.0;
 
@@ -1692,6 +2056,9 @@ static double gateOpenDelayS = 0.10;
         // Hold heading while the turn stick is centred (added after the ramp so it isn't lagged)
         if (resetHeld) resetHeadingLock();
         else turn += headingLockTurn(turnStickActive, driving, rampedTurn);
+
+        dbgTurnSent = turn;
+        dbgTurnLock = headingLockCorrection;
 
         if (odometryFaulted) {
             runFallbackDrive(forward, strafe, turn);
@@ -1977,8 +2344,9 @@ static double gateOpenDelayS = 0.10;
         boolean atSpeed = outtake.isAtSpeed(RobotConstants.feedSpeedToleranceTps);
         String shooter = shooterActive ? (atSpeed ? "READY" : "SPINNING UP")
                 : shooterIdle ? "IDLE" : "OFF";
-        telemetry.addData("Shooter", "%s  %.0f / %.0f%s", shooter,
+        telemetry.addData("Shooter", "%s  %.0f / %.0f%s%s", shooter,
                 outtake.getCurrentTPS(), outtake.getTargetTPS(),
+                outtake.isFirstBallReduced() ? "  (1st ball)" : "",
                 shooterTpsOffset != 0.0 ? String.format("  (offset %+.0f)", shooterTpsOffset) : "");
         telemetry.addData("Balls", intake.isBallConfirmed() ? "FULL" : "-");
         telemetry.addData("Fire", feederPermitted ? "FIRING" : feederBlockReason);
@@ -1993,7 +2361,12 @@ static double gateOpenDelayS = 0.10;
         telemetry.addData("Aim", aim);
         telemetry.addData("Goal", "%s %s  %.0f in (%s)", allianceLabel(),
                 upperGoalSelected ? "UPPER" : "LOWER", shotDistanceIn, shotDistanceSource());
-        telemetry.addData("Heading", "%s%s", headingLockState,
+        if (showTurnDebug) {
+            telemetry.addData("Turn", "stick %+.2f -> curved %+.3f -> sent %+.3f (lock %+.3f)%s",
+                    dbgTurnStick, dbgTurnCurved, dbgTurnSent, dbgTurnLock,
+                    cubicTurn ? "" : "  CUBIC OFF");
+        }
+        if (headingLockEnabled) telemetry.addData("Heading", "%s%s", headingLockState,
                 "LOCKED".equals(headingLockState) ? String.format(" %+.1f deg", headingLockErrorDeg) : "");
         telemetry.update();
     }
@@ -2064,6 +2437,10 @@ static double gateOpenDelayS = 0.10;
                 RobotConstants.outtakeTps, shooterTpsOffset);
         telemetry.addData("At Speed", outtake.isAtSpeed(RobotConstants.feedSpeedToleranceTps));
         telemetry.addData("Raw / Filtered TPS", "%.0f / %.0f", outtake.getRawTPS(), outtake.getCurrentTPS());
+        telemetry.addData("First Ball", "%s | full target %.0f",
+                outtake.isFirstBallReduced() ? String.format("REDUCED -%.1f%%",
+                        Outtake.firstBallTpsReduction * 100.0) : "full speed",
+                outtake.getFullTargetTPS());
         telemetry.addData("Feed Link", "scale %.2f | %.0f TPS",
                 outtake.getFeedLinkScale(), outtake.getFeedLinkTPS());
         telemetry.addData("Feeder", "%s (burst %s, gate %s)",
@@ -2109,6 +2486,8 @@ static double gateOpenDelayS = 0.10;
                 manualGoalMode ? "manual" : "auto");
         telemetry.addData("Target", "(%.2f, %.2f)", goalX, goalY);
         telemetry.addData("Distance", "%.2f in", distanceToGoalIn);
+        telemetry.addData("Camera Reloc", "%s | applied %d | last (%+.1f, %+.1f) in",
+                relocStatus, relocAppliedCount, relocLastDx, relocLastDy);
         telemetry.addData("Shot Distance", "%.1f in (%s) | LL corrected %.1f | source %s",
                 shotDistanceIn, shotDistanceSource(), llCorrectedIn, distanceSource);
         telemetry.addData("Distance Check", limelightRangeFresh()

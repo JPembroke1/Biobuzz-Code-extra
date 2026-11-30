@@ -89,11 +89,21 @@ public class fastRed2Tip extends OpMode {
     // The turret is set to the preload position in init, so the first shot doesn't wait for it.
     public static boolean firstShotSkipSettle = true;
     public static double BLOCK_RELEASE_SECONDS = 0.35;        // was 0.40
-    public static double PRELOAD_FEED_SECONDS = 0.80;         // was 1.00
+    public static double PRELOAD_FEED_SECONDS = 1.10;         // 1 Dec 2026: 0.80 -> 1.10 (slower feed)
     // Flower shots, split so each can be tuned (29 Nov 2026: 1.30 -> 1.00; video showed the
     // slot empty about 0.55-0.65 s into each feed, so 1.00 still leaves ~0.35 s spare)
-    public static double wallShotFeedSeconds = 1.00;          // shot 2, first flower's balls
-    public static double secondFlowerFeedSeconds = 1.00;      // shot 3, second flower's balls
+    // 1 Dec 2026: both +0.30 s for the slower feed below
+    public static double wallShotFeedSeconds = 1.30;          // shot 2, first flower's balls
+    public static double secondFlowerFeedSeconds = 1.30;      // shot 3, second flower's balls
+
+    /*
+     * Feed speed for this auto's shots only (1 Dec 2026, same as hiveTipRed). Outtake.feederPower
+     * (used elsewhere) is NOT changed. shootFeederPower = feeder motor power while shooting;
+     * shootIntakeFeedScale scales the intake's push into the feeder (1.0 = old fast feed).
+     * A slower feed takes longer to empty, so raise the feed seconds above if a ball is left.
+     */
+    public static double shootFeederPower = 0.50;
+    public static double shootIntakeFeedScale = 0.60;
 
     public static double FIRST_FLOWER_INTAKE_HOLD_SECONDS = 0.50;   // was 0.75
     public static double SECOND_FLOWER_INTAKE_HOLD_SECONDS = 0.35;  // was 0.45
@@ -111,6 +121,21 @@ public class fastRed2Tip extends OpMode {
     public static double bumpSpeed = 0.45;          // path speed for both moves
     public static double bumpHoldSeconds = 0.25;    // intake hold after driving back in
     public static double bumpTimeoutSeconds = 1.5;  // per move (stall detection usually ends it first)
+
+    /*
+     * Bump until the ball sensor says full (30 Nov 2026). Instead of a fixed number of bumps,
+     * the robot keeps bumping the flower until the ball sensor (intake.isBallConfirmed(), the
+     * last slot) has read a ball continuously for ballFullHoldSeconds, checked before each
+     * bump and during each hold. If it's already full after the intake hold, NO bump is done
+     * (saves time). Limits so it can't eat the auto: at most maxBumpsFirstFlower /
+     * maxBumpsSecondFlower bumps, and at most bumpUntilBallMaxSeconds in total per flower.
+     * bumpUntilBall = false = the old fixed bumpRepeats / secondBumpRepeats.
+     */
+    public static boolean bumpUntilBall = true;
+    public static int maxBumpsFirstFlower = 3;
+    public static int maxBumpsSecondFlower = 3;
+    public static double ballFullHoldSeconds = 0.25;
+    public static double bumpUntilBallMaxSeconds = 3.0;
 
     // Long drive toward the wall (path 4) moved toward the HIVE (27 Nov 2026), to keep clear of
     // the partner parking on our side. Shifts the end of path 3 and both ends of path 4 in +X
@@ -170,6 +195,16 @@ public class fastRed2Tip extends OpMode {
     public static double shot1Hood = Double.NaN;
     public static double shot2Hood = Double.NaN;
     public static double shot3Hood = Double.NaN;
+    /*
+     * First-ball slow-down per shot (1 Dec 2026). Same as the TeleOp: while the shot waits,
+     * the flywheel target is held Outtake.firstBallTpsReduction (2.5%, ~50 TPS) lower; as soon
+     * as the first ball dips the flywheel it goes back to the full shotNTps for the rest.
+     * Turned on as the robot drives to that shot, so the flywheel has settled at the lower
+     * speed before it fires. Shots 2 and 3: their first ball was going high.
+     */
+    public static boolean firstBallReduceShot1 = false;
+    public static boolean firstBallReduceShot2 = true;
+    public static boolean firstBallReduceShot3 = true;
     // Longest a shot waits for the pose aim (turret settled, Limelight locked) before firing.
     public static double poseAimMaxWaitSeconds = 0.60;
     // Sanity check on the pose aim. Your presets are tuned and known good, so if the odometry
@@ -266,6 +301,10 @@ public class fastRed2Tip extends OpMode {
     private double shooterFirstReadyTime = -1.0;   // when the shooter entered the stable band
     private double steadyTrackTargetTps = Double.NaN; // target the steady timer is for
     private double activeReadyTimeoutSeconds = 1.5;
+
+    // Ball sensor "full" tracking and bump-until-full state
+    private double ballFullSince = -1.0;
+    private String lastBumpResult = "NONE";
 
     // Limelight shot state
     private boolean visionLocked = false;
@@ -714,6 +753,7 @@ public class fastRed2Tip extends OpMode {
         resetRuntimeState();
         setPreloadTurretPosition();
         stopIntakeAndBlock();
+        outtake.setFirstBallReductionEnabled(firstBallReduceForShot(1));
         if (spinUpAtStart) outtake.setTargetTPS(useShotTps ? shotTps(1) : RobotConstants.outtakeTps);
         lastLoopTime = getRuntime();
         schedule(autoRoutine());
@@ -737,6 +777,7 @@ public class fastRed2Tip extends OpMode {
         updateVision();
         updateTurret(currentPose);
         intake.update();
+        updateBallFull();
         outtake.setHoodPosition(useShotTps ? shotHood(upcomingShot()) : RobotConstants.hoodPosition);
         // Lookup table: needs a fresh distance every loop (Outtake DISTANCE_TIMEOUT_SECONDS).
         // Off while the per-shot speeds are in use.
@@ -818,6 +859,7 @@ public class fastRed2Tip extends OpMode {
      * point, then holds the intake for bumpHoldSeconds. Repeated bumpRepeats times.
      */
     private Command bumpFirstFlower() {
+        if (bumpUntilBall) return bumpUntilFull(point2, point2Start, maxBumpsFirstFlower, "BUMP 1");
         return bumpFlower(point2, point2Start, bumpRepeats, "BUMP 1");
     }
 
@@ -826,7 +868,101 @@ public class fastRed2Tip extends OpMode {
      * during the intake hold, and the bump doesn't move it, so the shot starts settled.
      */
     private Command bumpSecondFlower() {
+        if (bumpUntilBall) return bumpUntilFull(point7, point7Start, maxBumpsSecondFlower, "BUMP 2");
         return bumpFlower(point7, point7Start, secondBumpRepeats, "BUMP 2");
+    }
+
+    /** Every loop: when the ball sensor started reading full continuously (-1 = not full). */
+    private void updateBallFull() {
+        if (intake.isBallConfirmed()) {
+            if (ballFullSince < 0.0) ballFullSince = getRuntime();
+        } else {
+            ballFullSince = -1.0;
+        }
+    }
+
+    /** Ball sensor has read full for at least ballFullHoldSeconds. */
+    private boolean ballSlotFull() {
+        return ballFullSince >= 0.0
+                && getRuntime() - ballFullSince >= Math.max(0.0, ballFullHoldSeconds);
+    }
+
+    private enum BumpPhase { CHECK, BACK, IN, HOLD }
+
+    /**
+     * Bumps the flower (back off bumpBackIn, drive back in, hold the intake) until the ball
+     * sensor reads full for ballFullHoldSeconds, up to maxBumps bumps or
+     * bumpUntilBallMaxSeconds. Already full before the first bump = no bump at all. The
+     * intake runs and the flower stays down the whole time.
+     */
+    private Command bumpUntilFull(Pose pickup, Pose approachFrom, int maxBumps, String name) {
+        final Leg backLeg = new Leg(pickup, bumpBackPose(pickup, approachFrom), bumpSpeed,
+                false, false, bumpTimeoutSeconds, name + " BACK");
+        final Leg inLeg = new Leg(bumpBackPose(pickup, approachFrom), pickup, bumpSpeed,
+                false, false, bumpTimeoutSeconds, name + " IN");
+        final BumpPhase[] phase = {BumpPhase.CHECK};
+        final int[] bumps = {0};
+        final double[] times = {0.0, 0.0};   // [0] start of the whole bump, [1] hold start
+
+        return new CommandBuilder()
+                .setStart(() -> {
+                    phase[0] = BumpPhase.CHECK;
+                    bumps[0] = 0;
+                    times[0] = getRuntime();
+                    holdFlowerCollection();
+                })
+                .setDone(() -> {
+                    double now = getRuntime();
+                    holdFlowerCollection();   // intake on, flower down, every loop
+                    boolean outOfTime = now - times[0] >= Math.max(0.0, bumpUntilBallMaxSeconds);
+
+                    switch (phase[0]) {
+                        case CHECK:
+                            if (ballSlotFull()) {
+                                lastBumpResult = String.format("%s: FULL after %d bump(s), %.1f s",
+                                        name, bumps[0], now - times[0]);
+                                return true;
+                            }
+                            if (bumps[0] >= Math.max(0, maxBumps) || outOfTime) {
+                                lastBumpResult = String.format("%s: NOT full, %d bump(s) (%s)",
+                                        name, bumps[0], outOfTime ? "time limit" : "bump limit");
+                                return true;
+                            }
+                            startBumpLeg(backLeg);
+                            phase[0] = BumpPhase.BACK;
+                            return false;
+                        case BACK:
+                            if (isLegFinished(backLeg)) {
+                                startBumpLeg(inLeg);
+                                phase[0] = BumpPhase.IN;
+                            }
+                            return false;
+                        case IN:
+                            if (isLegFinished(inLeg)) {
+                                releaseFollower();
+                                bumps[0]++;
+                                times[1] = now;
+                                phase[0] = BumpPhase.HOLD;
+                            }
+                            return false;
+                        case HOLD:
+                        default:
+                            if (ballSlotFull() || outOfTime
+                                    || now - times[1] >= Math.max(0.0, bumpHoldSeconds)) {
+                                phase[0] = BumpPhase.CHECK;
+                            }
+                            return false;
+                    }
+                });
+    }
+
+    /** Starts one move of a bump (same bookkeeping as followLeg). */
+    private void startBumpLeg(Leg leg) {
+        pathStartTime = getRuntime();
+        stallRefPose = null;
+        blockedRefPose = null;
+        currentPathTimedOut = false;
+        follower.follow(buildPath(leg));
     }
 
     /**
@@ -1000,6 +1136,7 @@ public class fastRed2Tip extends OpMode {
             stopIntakeAndBlock();
             // Head straight for the next shot's speed while driving there
             if (useShotTps) outtake.setTargetTPS(shotTps(shotCount + 1));
+            outtake.setFirstBallReductionEnabled(firstBallReduceForShot(shotCount + 1));
             return;
         }
 
@@ -1029,11 +1166,12 @@ public class fastRed2Tip extends OpMode {
 
     private void runShootFeed() {
         robotSettings.release();
+        double intakeScale = clamp(shootIntakeFeedScale, 0.0, 1.0);
         intake.intake(
-                RobotConstants.frontFeedSpeedAuto,
-                RobotConstants.backFeedSpeedAuto
+                RobotConstants.frontFeedSpeedAuto * intakeScale,
+                RobotConstants.backFeedSpeedAuto * intakeScale
         );
-        outtake.setFeederOn(true);
+        outtake.shooterPower(clamp(shootFeederPower, 0.0, 1.0));
     }
 
     private void stopIntakeAndBlock() {
@@ -1054,6 +1192,16 @@ public class fastRed2Tip extends OpMode {
             case 2: return shot2Tps;
             case 3: return shot3Tps;
             default: return RobotConstants.outtakeTps;
+        }
+    }
+
+    /** Whether shot n slows the flywheel for its first ball (see firstBallReduceShot3). */
+    private boolean firstBallReduceForShot(int n) {
+        switch (n) {
+            case 1: return firstBallReduceShot1;
+            case 2: return firstBallReduceShot2;
+            case 3: return firstBallReduceShot3;
+            default: return false;
         }
     }
 
@@ -1157,6 +1305,7 @@ public class fastRed2Tip extends OpMode {
     }
 
     private void finishAutoMechanisms() {
+        outtake.setFirstBallReductionEnabled(false);
         stopIntakeAndBlock();
         outtake.setTargetTPS(0.0);
         outtake.stopFeeder();
@@ -1399,6 +1548,8 @@ public class fastRed2Tip extends OpMode {
         goalInitialised = false;
         goalX = goalY = distanceToGoalIn = Double.NaN;
         lastAimShot = "NONE";
+        ballFullSince = -1.0;
+        lastBumpResult = "NONE";
     }
 
     private void displayTelemetry(Pose currentPose) {
@@ -1440,6 +1591,9 @@ public class fastRed2Tip extends OpMode {
         telemetry.addData("First Hold", "%.2f sec", FIRST_FLOWER_INTAKE_HOLD_SECONDS);
         telemetry.addData("Second Hold", "%.2f sec", SECOND_FLOWER_INTAKE_HOLD_SECONDS);
         telemetry.addData("Reverse Clear", "%.2f sec", FLOWER_REVERSE_CLEAR_SECONDS);
+        telemetry.addData("Ball Sensor", "%s | last bump: %s",
+                ballSlotFull() ? "FULL" : intake.isBallConfirmed() ? "full (holding)" : "-",
+                lastBumpResult);
         telemetry.addData(
                 "First Pickup",
                 "(%.1f, %.1f, %.1f deg)",
@@ -1489,6 +1643,9 @@ public class fastRed2Tip extends OpMode {
                 getRuntime() - shooterFirstReadyTime, spoolUpExtraSeconds));
         // Feeder is open loop now (no encoder), so show its power, not TPS
         telemetry.addData("Feeder Power", "%.2f", outtake.getFeederCommandedPower());
+        telemetry.addData("First Ball", outtake.isFirstBallReduced()
+                ? String.format("REDUCED %.0f (full %.0f)", outtake.getTargetTPS(), outtake.getFullTargetTPS())
+                : "full speed");
         telemetry.addData("Feed Link", "scale %.2f | %.0f TPS",
                 outtake.getFeedLinkScale(), outtake.getFeedLinkTPS());
         telemetry.addData("Hood Base", "%.3f", outtake.getHoodBase());

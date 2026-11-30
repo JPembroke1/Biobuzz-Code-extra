@@ -14,8 +14,12 @@ import org.firstinspires.ftc.robotcore.external.navigation.YawPitchRollAngles;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Limelight 3A version of the ArduCam subsystem (BIOBUZZ HIVE tracking).
@@ -26,7 +30,7 @@ import java.util.Locale;
  * - The Limelight does the AprilTag work on its own processor, so none of
  *   this costs Control Hub CPU. Exposure, gain, resolution, decimation,
  *   lens calibration and tag size are set per pipeline in the Limelight
- *   web UI (http://limelight.local:5801 or 172.29.0.1:5801 over USB),
+ *   web UI (http://limelight.local:5801, or 172.28.0.1:5801 through the Control Hub),
  *   not in code.
  * - The Limelight has no "AprilTag cluster" support. HIVE clusters are
  *   built here from the visible member tags (IDs 30-45): every member tag
@@ -104,8 +108,32 @@ public class LimelightCam {
      */
     public static String aimCellSide = "FAR";
 
+    /*
+     * Same setting when playing BLUE. Kept separate so it can be checked on the blue side:
+     * aim at the goal from the blue side and see which cell "Visible Clusters" names there.
+     * Default matches the old behaviour (one setting for both).
+     */
+    public static String aimCellSideBlue = "FAR";
+
     /** Minimum member tags visible before the cluster is used for aiming. */
     public static int aimMinTags = 2;   // was 1: one tag alone can't locate the cluster centre
+
+    /*
+     * Tag steadiness filter (30 Nov 2026). A HIVE tag that flickers in and out (e.g. 30/31 at
+     * long range) shifted the cell centre each time it appeared or vanished, twitching the
+     * turret. Now, counted in camera frames:
+     *   - a tag only joins its cell after tagConfirmFrames frames in a row;
+     *   - a joined tag that drops out is HELD for up to tagHoldFrames frames. Its position is
+     *     carried along from the cell's tags that are still visible (using how far apart they
+     *     were when last seen together), so a turning turret doesn't use a stale angle. If
+     *     none of its cell's steady tags are visible, it isn't held.
+     *   - if no tag of a cell is steady yet (cell just came into view), all its visible tags
+     *     are used at once, so first lock-on and tip detection aren't delayed.
+     * Simulated with 30/31 seen in 60% of frames: the tag set changed ~33 times a second
+     * before, ~0.2 with 3 / 6. tagConfirmFrames = 1 and tagHoldFrames = 0 = off.
+     */
+    public static int tagConfirmFrames = 3;
+    public static int tagHoldFrames = 6;
 
     // ---------------------------------------------------------------------
     // Diagnostics for telemetry
@@ -473,7 +501,35 @@ public class LimelightCam {
         }
     }
 
+    // Steadiness filter state (per HIVE tag ID, counted in camera frames)
+    private final Map<Integer, Integer> tagSeenStreak = new HashMap<>();
+    private final Map<Integer, Integer> tagMissStreak = new HashMap<>();
+    private final Set<Integer> steadyTags = new HashSet<>();
+    private final Map<Integer, TagDetection> lastSeenTag = new HashMap<>();
+    // Offset of tag a from tag b (same cell) when last seen together: bearing, elevation, range
+    private final Map<Long, double[]> pairOffsets = new HashMap<>();
+    private int heldTagCount = 0;
+
+    private void resetSteadiness() {
+        tagSeenStreak.clear();
+        tagMissStreak.clear();
+        steadyTags.clear();
+        lastSeenTag.clear();
+        pairOffsets.clear();
+        heldTagCount = 0;
+    }
+
+    private static long pairKey(int a, int b) {
+        return a * 1000L + b;
+    }
+
+    /** Number of tags currently being held through a dropout (for telemetry). */
+    public int getHeldTagCount() {
+        return heldTagCount;
+    }
+
     private void clearCaches() {
+        resetSteadiness();
         cachedTags = Collections.emptyList();
         cachedMemberTags = Collections.emptyList();
         cachedHives = Collections.emptyList();
@@ -498,25 +554,116 @@ public class LimelightCam {
             }
         }
 
-        // Group member tags into HIVE cells.
+        // Group member tags into HIVE cells, through the steadiness filter.
         List<HiveDetection> hives = new ArrayList<>();
-        List<HiveCell> seen = new ArrayList<>();
-        for (TagDetection tag : members) {
-            HiveCell cell = getHiveCellFromTagId(tag.id);
-            if (seen.contains(cell)) continue;
-            seen.add(cell);
-
-            List<TagDetection> group = new ArrayList<>();
-            for (TagDetection other : members) {
-                if (cell.equals(getHiveCellFromTagId(other.id))) group.add(other);
-            }
-            hives.add(buildHive(cell, group));
+        Map<HiveCell, List<TagDetection>> byCell = applySteadiness(members);
+        for (Map.Entry<HiveCell, List<TagDetection>> e : byCell.entrySet()) {
+            hives.add(buildHive(e.getKey(), e.getValue()));
         }
 
         cachedTags = Collections.unmodifiableList(tags);
         cachedMemberTags = Collections.unmodifiableList(members);
         cachedHives = Collections.unmodifiableList(hives);
         cachedMemberCell = memberCell;
+    }
+
+    /**
+     * Updates the per-tag streaks and returns, per HIVE cell, the tags to use this frame:
+     * the steady visible tags plus any steady tags being held through a short dropout
+     * (rebuilt from the steady tags still visible). A cell with no steady tags yet uses all
+     * of its visible tags.
+     */
+    private Map<HiveCell, List<TagDetection>> applySteadiness(List<TagDetection> members) {
+        int confirmAt = Math.max(1, tagConfirmFrames);
+        int holdFor = Math.max(0, tagHoldFrames);
+
+        Map<Integer, TagDetection> visible = new HashMap<>();
+        for (TagDetection t : members) visible.put(t.id, t);
+
+        // Streaks for every tag we know about
+        Set<Integer> known = new HashSet<>(tagSeenStreak.keySet());
+        known.addAll(visible.keySet());
+        for (int id : known) {
+            if (visible.containsKey(id)) {
+                Integer n = tagSeenStreak.get(id);
+                tagSeenStreak.put(id, (n == null ? 0 : n) + 1);
+                tagMissStreak.put(id, 0);
+                if (tagSeenStreak.get(id) >= confirmAt) steadyTags.add(id);
+            } else {
+                tagSeenStreak.put(id, 0);
+                Integer m = tagMissStreak.get(id);
+                int misses = (m == null ? 0 : m) + 1;
+                tagMissStreak.put(id, misses);
+                if (misses > holdFor) steadyTags.remove(id);
+            }
+        }
+
+        // Remember how far apart each pair of visible tags in the same cell is
+        for (TagDetection a : members) {
+            lastSeenTag.put(a.id, a);
+            for (TagDetection b : members) {
+                if (a.id == b.id) continue;
+                HiveCell ca = getHiveCellFromTagId(a.id);
+                if (ca == null || !ca.equals(getHiveCellFromTagId(b.id))) continue;
+                pairOffsets.put(pairKey(a.id, b.id), new double[]{
+                        a.bearing - b.bearing, a.elevation - b.elevation, a.range - b.range});
+            }
+        }
+
+        // Build each cell's tag list
+        Map<HiveCell, List<TagDetection>> byCell = new java.util.LinkedHashMap<>();
+        for (TagDetection t : members) {
+            HiveCell cell = getHiveCellFromTagId(t.id);
+            if (cell != null && !byCell.containsKey(cell)) byCell.put(cell, new ArrayList<>());
+        }
+        heldTagCount = 0;
+        for (Map.Entry<HiveCell, List<TagDetection>> e : byCell.entrySet()) {
+            HiveCell cell = e.getKey();
+            List<TagDetection> visibleInCell = new ArrayList<>();
+            List<TagDetection> steadyVisible = new ArrayList<>();
+            for (TagDetection t : members) {
+                if (!cell.equals(getHiveCellFromTagId(t.id))) continue;
+                visibleInCell.add(t);
+                if (steadyTags.contains(t.id)) steadyVisible.add(t);
+            }
+            if (steadyVisible.isEmpty()) {
+                e.getValue().addAll(visibleInCell);   // cell just appeared: use everything
+                continue;
+            }
+            e.getValue().addAll(steadyVisible);
+            // Hold steady tags of this cell that dropped out this frame
+            for (int id : steadyTags) {
+                if (visible.containsKey(id) || !cell.equals(getHiveCellFromTagId(id))) continue;
+                TagDetection held = rebuildHeldTag(id, steadyVisible);
+                if (held != null) {
+                    e.getValue().add(held);
+                    heldTagCount++;
+                }
+            }
+        }
+        return byCell;
+    }
+
+    /** A held tag's position from the visible steady tags and the last known offsets. */
+    private TagDetection rebuildHeldTag(int id, List<TagDetection> anchors) {
+        TagDetection last = lastSeenTag.get(id);
+        if (last == null) return null;
+        double bSum = 0.0, eSum = 0.0, rSum = 0.0;
+        int n = 0, rn = 0;
+        for (TagDetection a : anchors) {
+            double[] off = pairOffsets.get(pairKey(id, a.id));
+            if (off == null) continue;
+            bSum += a.bearing + off[0];
+            eSum += a.elevation + off[1];
+            n++;
+            if (Double.isFinite(a.range) && Double.isFinite(off[2])) {
+                rSum += a.range + off[2];
+                rn++;
+            }
+        }
+        if (n == 0) return null;
+        return new TagDetection(id, bSum / n, eSum / n, rn > 0 ? rSum / rn : last.range,
+                last.pitch, last.roll, last.yaw, last.area, last.hasPose);
     }
 
     private static TagDetection toTagDetection(LLResultTypes.FiducialResult f) {
@@ -900,7 +1047,8 @@ public class LimelightCam {
         if (alliance == null) {
             return null;
         }
-        String side = aimCellSide == null ? "FAR" : aimCellSide.trim().toUpperCase(Locale.US);
+        String sideSetting = alliance == Alliance.BLUE ? aimCellSideBlue : aimCellSide;
+        String side = sideSetting == null ? "FAR" : sideSetting.trim().toUpperCase(Locale.US);
 
         HiveDetection d;
         if (side.equals("ANY")) {

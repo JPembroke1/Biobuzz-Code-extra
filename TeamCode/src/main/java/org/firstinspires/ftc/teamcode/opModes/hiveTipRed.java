@@ -56,13 +56,25 @@ public class hiveTipRed extends OpMode {
 
     public static boolean VISION_ENABLED = true;
 
-    /* The cell the camera watches for the tip ("BLUE SCORING", "RED AUDIENCE", ...). */
-    public static String tipWatchCell = "BLUE SCORING";
     /*
-     * The same physical cell as seen when playing BLUE (colours swap). VERIFY on the blue side
-     * in INIT: "Visible Clusters" shows the names of the cells the camera can see.
+     * The cell the camera watches for the tip ("RED SCORING", "BLUE SCORING", "RED AUDIENCE"...).
+     * 30 Nov 2026: was "BLUE SCORING", which is visible before the tip, so the auto fired about
+     * TIP_FIRE_DELAY_SECONDS after start. Now waits for OUR (red) side to come into view.
+     * Check in INIT with the HIVE in its starting state: "Watched Cell" must say "not seen".
      */
-    public static String tipWatchCellBlue = "RED SCORING";
+    public static String tipWatchCell = "RED SCORING";
+    /* Same for the BLUE entry (colours swap). Check "Watched Cell" in INIT on the blue side. */
+    public static String tipWatchCellBlue = "BLUE SCORING";
+
+    /*
+     * Safety (30 Nov 2026): if the watched cell is ALREADY visible when the tip wait starts, it
+     * can't be the tip yet, so the tip only counts once the cell has been out of view for
+     * tipMustDisappearFrames frames and then comes back. Stops the auto firing straight away
+     * if the wrong cell is set or the camera sees it from the start. The HIVE_TIP_WAIT_SECONDS
+     * timeout still applies. false = old behaviour.
+     */
+    public static boolean tipIgnoreIfVisibleAtStart = true;
+    public static int tipMustDisappearFrames = 3;
 
     /*
      * Turret position during the tip wait (the camera turns with the turret).
@@ -70,7 +82,9 @@ public class hiveTipRed extends OpMode {
      * turret move (or settle wait) between the tip and the shot. The turret is set here in
      * INIT, so check "Watched Cell" on the Driver Station before pressing start.
      */
-    public static double tipWatchTurretPosition = Double.NaN;
+    // 30 Nov 2026: held at the old 0.35 so the camera still sees the same cell while the
+    // first-shot turret moved to 0.30. NaN = use FAR_WALL_TURRET_POSITION.
+    public static double tipWatchTurretPosition = 0.35;
 
     /*
      * true  = the tip is the watched cell being SEEN for HIVE_TIP_CONFIRM_FRAMES frames.
@@ -90,7 +104,8 @@ public class hiveTipRed extends OpMode {
     // From here down: fastRed2Tip's back end (paths 6-8, shots 2 and 3)
     // ---------------------------------------------------------------------------------------
 
-    public static double FAR_WALL_TURRET_POSITION = 0.35;       // fast auto wall shot
+    // 30 Nov 2026: 0.35 -> 0.30 (higher = left, LEFT_SERVO_LIMIT = 1.0)
+    public static double FAR_WALL_TURRET_POSITION = 0.30;       // first (wall) shot
     public static double SECOND_FLOWER_TURRET_POSITION = 0.45;
     public static double TRAVEL_TURRET_POSITION = 0.50;
     public static double AUTO_TURRET_TRIM = 0.0;
@@ -104,11 +119,27 @@ public class hiveTipRed extends OpMode {
     // Shooter must stay within +/- shooterStableBandFraction of target for this long to feed.
     public static double spoolUpExtraSeconds = 0.75;
     public static double shooterStableBandFraction = 0.03;
+    /*
+     * true (29 Nov 2026, same as fastRed2Tip) = steady speed is tracked all the time, not only
+     * from the start of each shot, so a flywheel that has been steady through the tip wait or
+     * the drive fires as soon as the turret and blocker are ready. Same overshoot protection.
+     */
+    public static boolean trackSteadySpeedContinuously = true;
     // The first shot may come only TIP_FIRE_DELAY_SECONDS after start, so it gets longer.
     public static double firstShotReadyTimeoutSeconds = 2.5;
     public static double BLOCK_RELEASE_SECONDS = 0.35;
-    public static double FIRST_SHOT_FEED_SECONDS = 0.80;   // the preload balls
-    public static double FLOWER_FEED_SECONDS = 1.30;
+    public static double FIRST_SHOT_FEED_SECONDS = 1.10;   // 30 Nov: 0.80 -> 1.10 (slower feed)   // the preload balls
+    // Second-flower shot (29 Nov 2026: 1.30 -> 1.00, same as fastRed2Tip)
+    public static double secondFlowerFeedSeconds = 1.30;   // 30 Nov: 1.00 -> 1.30 (slower feed)
+
+    /*
+     * Feed speed for this auto's shots only (30 Nov 2026). Outtake.feederPower (0.9, used by
+     * TeleOp and the other autos) is NOT changed. shootFeederPower = feeder motor power while
+     * shooting; shootIntakeFeedScale scales the intake's push into the feeder (1.0 = as before).
+     * A slower feed takes longer to empty, so raise the feed seconds above if a ball is left.
+     */
+    public static double shootFeederPower = 0.50;   // 30 Nov: 0.70 -> 0.50
+    public static double shootIntakeFeedScale = 0.60;   // 30 Nov: 1.0 -> 0.60
 
     public static double SECOND_FLOWER_INTAKE_HOLD_SECONDS = 0.35;
     public static double FLOWER_LIFT_DELAY_SECONDS = 0.15;
@@ -119,6 +150,18 @@ public class hiveTipRed extends OpMode {
     public static double bumpSpeed = 0.45;
     public static double bumpHoldSeconds = 0.25;
     public static double bumpTimeoutSeconds = 1.5;
+
+    /*
+     * Bump until the ball sensor says full (same as fastRed2Tip, 30 Nov 2026): keeps bumping
+     * the second flower until intake.isBallConfirmed() has read a ball for ballFullHoldSeconds
+     * (checked before each bump and during each hold). Already full after the intake hold =
+     * no bump. Limits: maxBumpsSecondFlower bumps, bumpUntilBallMaxSeconds in total.
+     * bumpUntilBall = false = the fixed secondBumpRepeats above.
+     */
+    public static boolean bumpUntilBall = true;
+    public static int maxBumpsSecondFlower = 3;
+    public static double ballFullHoldSeconds = 0.25;
+    public static double bumpUntilBallMaxSeconds = 3.0;
 
     public static boolean passThroughEnabled = true;
     public static double passThroughToleranceIn = 4.0;
@@ -131,7 +174,7 @@ public class hiveTipRed extends OpMode {
 
     // Fixed flywheel speed per shot. After a shot the flywheel goes straight to the next one.
     // Hood: NaN = RobotConstants.hoodPosition.
-    public static double shot1Tps = 2000.0;   // wall shot (fast auto shot 2)
+    public static double shot1Tps = 1980.0;   // wall shot (30 Nov 2026: 2000 -> 1980)
     public static double shot2Tps = 1970.0;   // second flower (fast auto shot 3)
     public static double shot1Hood = Double.NaN;
     public static double shot2Hood = Double.NaN;
@@ -167,6 +210,7 @@ public class hiveTipRed extends OpMode {
     private boolean shooterReadyTimeoutFired = false;
     private double activeReadyTimeoutSeconds = 1.5;
     private double shooterFirstReadyTime = -1.0;
+    private double steadyTrackTargetTps = Double.NaN;
     private boolean anyPathTimeoutFired = false;
     private boolean currentPathTimedOut = false;
     private String lastTimedOutPath = "NONE";
@@ -189,6 +233,8 @@ public class hiveTipRed extends OpMode {
     private double shootFeedSeconds = 0.0;
 
     private boolean visionLocked = false;
+    private double ballFullSince = -1.0;
+    private String lastBumpResult = "NONE";
     private String lastVisionShot = "NONE";
 
     // HIVE wait
@@ -200,6 +246,9 @@ public class hiveTipRed extends OpMode {
     private boolean hiveTipTimedOut = false;
     private Boolean tipBaselineUpright = null;
     private long lastTipFrameId = -1L;
+    // Visible-at-start guard: null = not decided yet, true = must disappear first
+    private Boolean tipSeenAtStart = null;
+    private int tipMissingFrames = 0;
     /* Tip timed out with SHOOT_ON_TIP_TIMEOUT false: skip shots and the flower, only park. */
     private boolean skipToPark = false;
 
@@ -215,8 +264,11 @@ public class hiveTipRed extends OpMode {
     private final Pose start = poseFactory.of(23.7064, 130.1432, 90.0);   // fast auto point5
     private final Pose point6 = poseFactory.of(42.0, 104.1657, 90.0);
     private final Pose point7Start = poseFactory.of(42.0, 104.1657, 90.0);
-    private final Pose point7 = poseFactory.of(43.0, 120.0, 90.0);
-    private final Pose point8Start = poseFactory.of(43.0, 120.0, 90.0);
+    // 30 Nov 2026: pickup moved secondFlowerExtraIn further toward the wall (+Y); the robot
+    // was stopping ~8 in short of the flower. Point 8 starts from the real pose anyway.
+    public static double secondFlowerExtraIn = 8.0;
+    private Pose point7() { return new Pose(43.0, 120.0 + secondFlowerExtraIn, Math.toRadians(90.0)); }
+    private final Pose point8Start = poseFactory.of(43.0, 128.0, 90.0);
     private final Pose point8 = poseFactory.of(0.0, 116.1719, 0.0);
 
     private static class Leg {
@@ -245,7 +297,7 @@ public class hiveTipRed extends OpMode {
     }
 
     private Leg leg7() {
-        return new Leg(point7Start, point7, FLOWER_COLLECT_SPEED, PATH7_TIMEOUT_SECONDS,
+        return new Leg(point7Start, point7(), FLOWER_COLLECT_SPEED, PATH7_TIMEOUT_SECONDS,
                 "PATH 7", false, false);
     }
 
@@ -468,8 +520,11 @@ public class hiveTipRed extends OpMode {
         telemetry.addData("Visible Clusters", visibleClusterText);
         telemetry.addData("Watched Cell", watchedText());
         if (TIP_ON_VISIBLE && watchedVisible) {
-            telemetry.addLine("NOTE: watched cell already visible - will fire "
-                    + TIP_FIRE_DELAY_SECONDS + " s after start");
+            telemetry.addLine(tipIgnoreIfVisibleAtStart
+                    ? "WARNING: watched cell already visible - the tip will only count after it"
+                      + " disappears and comes back. Check tipWatchCell / turret position."
+                    : "NOTE: watched cell already visible - will fire "
+                      + TIP_FIRE_DELAY_SECONDS + " s after start");
         }
         telemetry.addData("Shots", "wall %.0f TPS @ %.3f | flower %.0f TPS @ %.3f",
                 shot1Tps, FAR_WALL_TURRET_POSITION, shot2Tps, SECOND_FLOWER_TURRET_POSITION);
@@ -516,6 +571,8 @@ public class hiveTipRed extends OpMode {
         outtake.setHoodPosition(shotHood(upcomingShot()));
         outtake.setGoalDistance(Double.NaN);   // fixed per-shot TPS
         outtake.update();
+        updateSteadySpeedTracker();
+        updateBallFull();
 
         if (lastTelemetryTime < 0.0 || loopNow - lastTelemetryTime >= TELEMETRY_INTERVAL_SECONDS) {
             lastTelemetryTime = loopNow;
@@ -555,8 +612,10 @@ public class hiveTipRed extends OpMode {
                 followTravel(leg6()),
                 collectFlower(leg7(), SECOND_FLOWER_INTAKE_HOLD_SECONDS,
                         SECOND_FLOWER_TURRET_POSITION),
-                bumpFlower(point7, point7Start, secondBumpRepeats, "BUMP 2"),
-                shootCycle(SECOND_FLOWER_TURRET_POSITION, FLOWER_FEED_SECONDS),
+                bumpUntilBall
+                        ? bumpUntilFull(point7(), point7Start, maxBumpsSecondFlower, "BUMP 2")
+                        : bumpFlower(point7(), point7Start, secondBumpRepeats, "BUMP 2"),
+                shootCycle(SECOND_FLOWER_TURRET_POSITION, secondFlowerFeedSeconds),
                 parkAndLiftFlower(),
                 instant(this::finishAutoMechanisms)
         );
@@ -604,6 +663,91 @@ public class hiveTipRed extends OpMode {
             );
         }
         return sequential(steps);
+    }
+
+    /** Every loop: when the ball sensor started reading full continuously (-1 = not full). */
+    private void updateBallFull() {
+        if (intake.isBallConfirmed()) {
+            if (ballFullSince < 0.0) ballFullSince = getRuntime();
+        } else {
+            ballFullSince = -1.0;
+        }
+    }
+
+    private boolean ballSlotFull() {
+        return ballFullSince >= 0.0
+                && getRuntime() - ballFullSince >= Math.max(0.0, ballFullHoldSeconds);
+    }
+
+    private enum BumpPhase { CHECK, BACK, IN, HOLD }
+
+    /** Bumps until the ball sensor reads full (see bumpUntilBall). */
+    private Command bumpUntilFull(Pose pickup, Pose approachFrom, int maxBumps, String name) {
+        final Leg backLeg = new Leg(pickup, bumpBackPose(pickup, approachFrom), bumpSpeed,
+                bumpTimeoutSeconds, name + " BACK", false, false);
+        final Leg inLeg = new Leg(bumpBackPose(pickup, approachFrom), pickup, bumpSpeed,
+                bumpTimeoutSeconds, name + " IN", false, false);
+        final BumpPhase[] phase = {BumpPhase.CHECK};
+        final int[] bumps = {0};
+        final double[] times = {0.0, 0.0};
+
+        return new CommandBuilder()
+                .setStart(() -> {
+                    phase[0] = BumpPhase.CHECK;
+                    bumps[0] = 0;
+                    times[0] = getRuntime();
+                    holdFlowerCollection();
+                })
+                .setDone(() -> {
+                    if (skipToPark) return true;
+                    double now = getRuntime();
+                    holdFlowerCollection();
+                    boolean outOfTime = now - times[0] >= Math.max(0.0, bumpUntilBallMaxSeconds);
+                    switch (phase[0]) {
+                        case CHECK:
+                            if (ballSlotFull()) {
+                                lastBumpResult = String.format("%s: FULL after %d bump(s), %.1f s",
+                                        name, bumps[0], now - times[0]);
+                                return true;
+                            }
+                            if (bumps[0] >= Math.max(0, maxBumps) || outOfTime) {
+                                lastBumpResult = String.format("%s: NOT full, %d bump(s) (%s)",
+                                        name, bumps[0], outOfTime ? "time limit" : "bump limit");
+                                return true;
+                            }
+                            startBumpLeg(backLeg);
+                            phase[0] = BumpPhase.BACK;
+                            return false;
+                        case BACK:
+                            if (isLegFinished(backLeg)) {
+                                startBumpLeg(inLeg);
+                                phase[0] = BumpPhase.IN;
+                            }
+                            return false;
+                        case IN:
+                            if (isLegFinished(inLeg)) {
+                                releaseFollower();
+                                bumps[0]++;
+                                times[1] = now;
+                                phase[0] = BumpPhase.HOLD;
+                            }
+                            return false;
+                        case HOLD:
+                        default:
+                            if (ballSlotFull() || outOfTime
+                                    || now - times[1] >= Math.max(0.0, bumpHoldSeconds)) {
+                                phase[0] = BumpPhase.CHECK;
+                            }
+                            return false;
+                    }
+                });
+    }
+
+    private void startBumpLeg(Leg leg) {
+        pathStartTime = getRuntime();
+        blockedRefPose = null;
+        currentPathTimedOut = false;
+        follower.follow(buildPath(leg));
     }
 
     private Pose bumpBackPose(Pose pickup, Pose approachFrom) {
@@ -677,6 +821,8 @@ public class hiveTipRed extends OpMode {
                     hiveTipConfirmCount = 0;
                     lastTipFrameId = -1L;
                     tipBaselineUpright = null;
+                    tipSeenAtStart = null;
+                    tipMissingFrames = 0;
                     hiveTipConfirmed = false;
                     hiveTipTimedOut = false;
                     skipToPark = false;
@@ -708,13 +854,29 @@ public class hiveTipRed extends OpMode {
         if (!hiveTipWaitActive || !visionAvailable || hiveTipConfirmed || hiveTipTimedOut) return;
 
         LimelightCam.HiveDetection watched = readWatchedCell();
+        long frameId = limelightCam.getFrameId();
+        boolean newFrame = frameId != lastTipFrameId;
+
+        // Visible-at-start guard: decide on the first frame, then wait for it to disappear
+        if (tipIgnoreIfVisibleAtStart && newFrame) {
+            if (tipSeenAtStart == null) tipSeenAtStart = watched != null;
+            if (Boolean.TRUE.equals(tipSeenAtStart)) {
+                lastTipFrameId = frameId;
+                hiveTipConfirmCount = 0;
+                tipMissingFrames = watched == null ? tipMissingFrames + 1 : 0;
+                if (tipMissingFrames >= Math.max(1, tipMustDisappearFrames)) {
+                    tipSeenAtStart = false;   // it has gone: the next sighting is the tip
+                }
+                return;
+            }
+        }
+
         if (watched == null) {
             hiveTipConfirmCount = 0;
             return;
         }
 
-        long frameId = limelightCam.getFrameId();
-        if (frameId == lastTipFrameId) return;
+        if (!newFrame) return;
         lastTipFrameId = frameId;
 
         boolean upright = isUpright(watched.roll);
@@ -830,7 +992,7 @@ public class hiveTipRed extends OpMode {
                 ? firstShotReadyTimeoutSeconds : SHOOT_READY_TIMEOUT_SECONDS;
         startShooterReadyWait();
         stopIntakeAndBlock();
-        shooterFirstReadyTime = -1.0;
+        if (!trackSteadySpeedContinuously) shooterFirstReadyTime = -1.0;
         shootFeedSeconds = feedSeconds;
         shootPhase = ShootPhase.WAIT;
         visionLocked = false;
@@ -896,8 +1058,10 @@ public class hiveTipRed extends OpMode {
 
     private void runShootFeed() {
         robotSettings.release();
-        intake.intake(RobotConstants.frontFeedSpeedAuto, RobotConstants.backFeedSpeedAuto);
-        outtake.setFeederOn(true);
+        double intakeScale = Math.max(0.0, Math.min(1.0, shootIntakeFeedScale));
+        intake.intake(RobotConstants.frontFeedSpeedAuto * intakeScale,
+                RobotConstants.backFeedSpeedAuto * intakeScale);
+        outtake.shooterPower(Math.max(0.0, Math.min(1.0, shootFeederPower)));
     }
 
     private void stopIntakeAndBlock() {
@@ -927,7 +1091,13 @@ public class hiveTipRed extends OpMode {
 
     /** Stable band held for spoolUpExtraSeconds (overspeed is not stable), or the timeout. */
     private boolean shooterSpooled(double now) {
-        if (shooterInStableBand()) {
+        if (trackSteadySpeedContinuously) {
+            boolean sameTarget = Math.abs(outtake.getTargetTPS() - steadyTrackTargetTps) <= 0.5;
+            if (sameTarget && shooterInStableBand() && shooterFirstReadyTime >= 0.0
+                    && now - shooterFirstReadyTime >= Math.max(0.0, spoolUpExtraSeconds)) {
+                return true;
+            }
+        } else if (shooterInStableBand()) {
             if (shooterFirstReadyTime < 0.0) shooterFirstReadyTime = now;
             if (now - shooterFirstReadyTime >= Math.max(0.0, spoolUpExtraSeconds)) return true;
         } else {
@@ -938,6 +1108,21 @@ public class hiveTipRed extends OpMode {
             return true;
         }
         return false;
+    }
+
+    /** Every loop: how long the flywheel has been steady at its current target. */
+    private void updateSteadySpeedTracker() {
+        if (!trackSteadySpeedContinuously) return;
+        double target = outtake.getTargetTPS();
+        if (!(Math.abs(target - steadyTrackTargetTps) <= 0.5)) {   // also true for NaN
+            steadyTrackTargetTps = target;
+            shooterFirstReadyTime = -1.0;
+        }
+        if (shooterInStableBand()) {
+            if (shooterFirstReadyTime < 0.0) shooterFirstReadyTime = getRuntime();
+        } else {
+            shooterFirstReadyTime = -1.0;
+        }
     }
 
     private boolean shooterInStableBand() {
@@ -1068,6 +1253,9 @@ public class hiveTipRed extends OpMode {
     }
 
     private void resetRuntimeState() {
+        steadyTrackTargetTps = Double.NaN;
+        ballFullSince = -1.0;
+        lastBumpResult = "NONE";
         activeTurretPosition = TRAVEL_TURRET_POSITION;
         shotCount = 0;
         shooterReadyStartTime = 0.0;
@@ -1102,6 +1290,8 @@ public class hiveTipRed extends OpMode {
         hiveTipTimedOut = false;
         tipBaselineUpright = null;
         lastTipFrameId = -1L;
+        tipSeenAtStart = null;
+        tipMissingFrames = 0;
         skipToPark = false;
     }
 
@@ -1124,7 +1314,8 @@ public class hiveTipRed extends OpMode {
                 tipElapsed, HIVE_TIP_WAIT_SECONDS,
                 hiveTipConfirmCount, Math.max(1, HIVE_TIP_CONFIRM_FRAMES));
         telemetry.addData("Skip To Park", skipToPark);
-        telemetry.addData("Watched Cell", "%s: %s", watchCell(), watchedText());
+        telemetry.addData("Watched Cell", "%s: %s%s", watchCell(), watchedText(),
+                Boolean.TRUE.equals(tipSeenAtStart) ? "  (seen at start - waiting for it to go)" : "");
         telemetry.addData("Visible Clusters", visibleClusterText);
 
         telemetry.addLine("===== PATHS =====");
@@ -1132,6 +1323,9 @@ public class hiveTipRed extends OpMode {
         telemetry.addData("Last Timeout", lastTimedOutPath);
         telemetry.addData("Blocked", "%d | last: %s", blockedCount, lastBlockedPath);
         telemetry.addData("Last Pass-Through", lastPassThroughPath);
+        telemetry.addData("Ball Sensor", "%s | last bump: %s",
+                ballSlotFull() ? "FULL" : intake.isBallConfirmed() ? "full (holding)" : "-",
+                lastBumpResult);
 
         telemetry.addLine("===== SHOOTER =====");
         telemetry.addData("Shot", "%d | %s", shotCount, shootPhase);
