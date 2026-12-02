@@ -76,10 +76,19 @@ public class Outtake {
      * Uses its own faster speed filter (feedLinkFilterAlpha on the raw
      * encoder speed), so the flywheel controller's tuning is unchanged.
      */
-    public static boolean feedLinkEnabled = true;
-    public static double feedLinkFullBandFraction = 0.015;  // 1.5 % low: full power
-    public static double feedLinkMinBandFraction = 0.04;    // 4 % low: minimum
-    public static double feedLinkMinScale = 0.30;           // of the requested power
+    public static boolean feedLinkEnabled = false;   // 2 Dec 2026: off, feeding was better without it
+    // 2 Dec 2026, stronger: starts slowing at a 1 % dip (was 1.5 %), reaches the minimum at
+    // 3 % (was 4 %), and the minimum is 20 % power (was 30 %). 2 Dec: 0.30 -> 0.50 -> 0.30 -> 0.20
+    public static double feedLinkFullBandFraction = 0.010;  // 1 % low: full power
+    public static double feedLinkMinBandFraction = 0.03;    // 3 % low: minimum
+    public static double feedLinkMinScale = 0.20;
+    /*
+     * 2 Dec 2026: the feed link only slows the feeder for this long after feeding starts; after
+     * that the feeder runs at its full requested power so the LAST ball (nothing behind it
+     * pushing) doesn't stall while the flywheel is still recovering. Keeps the gentle feed for
+     * the first balls. 0 or less = feed link the whole time (old behaviour).
+     */
+    public static double feedLinkMaxSeconds = 0.9;
     public static double feedLinkFilterAlpha = 0.50;
     // Skip hub writes for changes smaller than this (saves loop time)
     public static double feedLinkMinPowerStep = 0.02;
@@ -170,6 +179,13 @@ public class Outtake {
     public static double firstBallDipFraction = 0.015;
     public static double firstBallMaxSeconds = 0.5;
     public static double firstBallRearmSeconds = 0.3;
+    /*
+     * 2 Dec 2026: after the first ball, ease the target back up to full over this long instead
+     * of jumping. The jump (with the flywheel also recovering from the first ball's dip) made
+     * the controller push hard and the wheel overshoot, so the SECOND ball went high.
+     * 0 = old instant jump.
+     */
+    public static double firstBallRampSeconds = 0.0;   // 2 Dec 2026: ramp off (instant return to full speed)
 
     public static double LUT_HOOD_1 = 0.70;   // NEW, close-shot hood angle (test)
     public static double LUT_HOOD_2 = 0.70;   // NEW, close-shot hood angle (test)
@@ -569,8 +585,8 @@ public class Outtake {
         regressionStatus = p.status;
         if (!p.valid) return;
 
-        shooter.setTargetTPS(p.tps);
-        hoodBase = p.hood;
+        shooter.setTargetTPS(Math.max(0.0, p.tps + lutTpsOffset));
+        hoodBase = clampHood(p.hood + lutHoodOffset);
         usingDistanceRegression = true;
     }
 
@@ -606,7 +622,16 @@ public class Outtake {
 
         double wanted = feederRequested;
         feedLinkScale = 1.0;
-        boolean linked = feedLinkEnabled && wanted > 0.0;
+        long nowNs = System.nanoTime();
+        if (wanted > 0.0) {
+            if (feedLinkOnSinceNs == 0L) feedLinkOnSinceNs = nowNs;
+        } else {
+            feedLinkOnSinceNs = 0L;
+        }
+        boolean tail = Double.isFinite(feedLinkMaxSeconds) && feedLinkMaxSeconds > 0.0
+                && feedLinkOnSinceNs != 0L
+                && (nowNs - feedLinkOnSinceNs) / 1e9 >= feedLinkMaxSeconds;
+        boolean linked = feedLinkEnabled && wanted > 0.0 && !tail;
         if (linked) {
             feedLinkScale = computeFeedLinkScale();
             wanted = feederRequested * feedLinkScale;
@@ -684,10 +709,22 @@ public class Outtake {
 
     /** Updates shot selection, voltage, shooter control and hood only. */
     // First-ball reduction state (instance: only OpModes that enable it use it)
+    // Per-OpMode trims on top of the lookup table (e.g. the TeleOp's lower goal). 0 = none.
+    private double lutTpsOffset = 0.0;
+    private double lutHoodOffset = 0.0;
+
+    /** Adds tpsOffset and hoodOffset to every lookup-table result until changed. */
+    public void setLutOffsets(double tpsOffset, double hoodOffset) {
+        lutTpsOffset = Double.isFinite(tpsOffset) ? tpsOffset : 0.0;
+        lutHoodOffset = Double.isFinite(hoodOffset) ? hoodOffset : 0.0;
+    }
+
     private boolean firstBallModeEnabled = false;
     private boolean firstBallArmed = true;
     private long feederOnSinceNs = 0L;
+    private long feedLinkOnSinceNs = 0L;   // start of the current feed (feed link time limit)
     private long feederOffSinceNs = 0L;
+    private long firstBallReleasedNs = 0L;   // when the first ball went (start of the ramp)
     private double fullTargetTPS = 0.0;
 
     /** Turns the first-ball reduction on for this OpMode (TeleOp). Off by default. */
@@ -728,15 +765,32 @@ public class Outtake {
                 boolean dipped = shooter.primed && Double.isFinite(shooter.rawTPS)
                         && shooter.rawTPS < reducedTarget * (1.0 - Math.abs(firstBallDipFraction));
                 boolean timedOut = (now - feederOnSinceNs) / 1e9 >= firstBallMaxSeconds;
-                if (dipped || timedOut) firstBallArmed = false;   // first ball has gone
+                if (dipped || timedOut) {
+                    firstBallArmed = false;   // first ball has gone
+                    firstBallReleasedNs = now;
+                }
             }
         } else {
             feederOnSinceNs = 0L;
             if (feederOffSinceNs == 0L) feederOffSinceNs = now;
-            if ((now - feederOffSinceNs) / 1e9 >= firstBallRearmSeconds) firstBallArmed = true;
+            if ((now - feederOffSinceNs) / 1e9 >= firstBallRearmSeconds) {
+                firstBallArmed = true;
+                firstBallReleasedNs = 0L;
+            }
         }
 
-        if (firstBallArmed && reduction > 0.0) shooter.setTargetTPS(reducedTarget);
+        if (firstBallArmed && reduction > 0.0) {
+            shooter.setTargetTPS(reducedTarget);
+        } else if (!firstBallArmed && reduction > 0.0 && firstBallReleasedNs != 0L
+                && Double.isFinite(firstBallRampSeconds) && firstBallRampSeconds > 0.0) {
+            // Ease from the reduced target up to full after the first ball
+            double t = (now - firstBallReleasedNs) / 1e9 / firstBallRampSeconds;
+            if (t < 1.0) {
+                shooter.setTargetTPS(reducedTarget + (fullTargetTPS - reducedTarget) * Math.max(0.0, t));
+            } else {
+                firstBallReleasedNs = 0L;   // ramp finished
+            }
+        }
     }
 
     public void updateShooter() {

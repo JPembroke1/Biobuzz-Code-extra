@@ -116,7 +116,11 @@ public class Turret {
     // about 14 degrees).
     // ---------------------------------------------------------------------
 
-    public static double TURRET_OFFSET_X_IN = 0.0;
+    // 2 Dec 2026: X -5.6 = turret 5.6 in BEHIND the robot centre. From the field: reset at
+    // the upper corner (robot centre Y 134.0, facing +Y), drive until the turret centre is
+    // over the 1500 mm mark from the wall (turret Y 82.4): odometry read robot centre Y 88.0.
+    // CHECK with a ruler on the robot (centre of the 380 x 308 mm frame to the turret axis).
+    public static double TURRET_OFFSET_X_IN = -5.6;
     public static double TURRET_OFFSET_Y_IN = 0.0;
 
     public static double MIN_AIM_DISTANCE_IN = 1.0;

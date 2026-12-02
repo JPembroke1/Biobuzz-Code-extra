@@ -102,8 +102,11 @@ public class CombinedTeleOp extends OpMode {
     public static double ROBOT_LENGTH_MM = 380.0;
     public static double ROBOT_WIDTH_MM = 308.0;
 
-    public static double RED_LOWER_GOAL_X = 55.00;
-    public static double RED_LOWER_GOAL_Y = 70.00;
+    public static double RED_LOWER_GOAL_X = 59.06;   // 1 Dec 2026: 55 -> 59.06, same as the upper goal (measured)
+    // 1 Dec 2026: 70 -> 62. Aim was ~8 in left of the lower goal from both sides of it
+    // (shooting toward +X, right = -Y). The upper goal aims fine, so this is the goal point.
+    // 2 Dec 2026: 60 -> 70 after the turret offset fix, still right at 70 -> 74 (higher = aim left)
+    public static double RED_LOWER_GOAL_Y = 76.00;   // 2 Dec: 74 -> 76 (a little right)
     public static double RED_UPPER_GOAL_X = 59.06;
     public static double RED_UPPER_GOAL_Y = 94.81;
     /*
@@ -120,10 +123,41 @@ public class CombinedTeleOp extends OpMode {
     public static double BLUE_UPPER_GOAL_X = 80;
     public static double BLUE_UPPER_GOAL_Y = 94.81;
 
+    /*
+     * Lower goal shot speed (1 Dec 2026). The lookup table was tuned on the upper goal and the
+     * lower goal shots were too slow, so for the lower goal the table is read this many inches
+     * further away. On the current table 1 in is about 7.5 TPS (6 in = about +45 TPS). The hood
+     * follows the table too. Raise if still short, lower if long. 0 = off.
+     */
+    public static double lowerGoalDistanceOffsetIn = 0.0;   // 2 Dec 2026: 6 -> 0 after the turret offset fix (it was flattening the hood)
+    /*
+     * Lower goal trims on the lookup table result (2 Dec 2026), separate from the distance so
+     * speed and hood can be tuned independently. Lower goal only; upper goal unaffected.
+     *   lowerGoalTpsOffset:  + = faster (shots short -> raise)
+     *   lowerGoalHoodOffset: hood servo position added; the table uses 0.70 close and 0.60 far,
+     *                        so - = flatter shot, + = higher arc
+     */
+    public static double lowerGoalTpsOffset = 0.0;   // 2 Dec: 30 -> 50 -> 40 -> 30 -> 15 -> 0 (still high)
+    public static double lowerGoalHoodOffset = -0.02;   // 2 Dec: -0.04 -> -0.02 (hitting the HIVE base)
+    // Same trims for the upper (far) goal (2 Dec 2026: shots low after the turret offset fix)
+    public static double upperGoalTpsOffset = 45.0;   // 2 Dec: 30 -> 45
+    public static double upperGoalHoodOffset = -0.02;   // 2 Dec: same arc as the lower goal
+
     public static double GOAL_SWITCH_Y_IN = 70.75;
     public static double GOAL_HYSTERESIS_IN = 1.0;
 
-    public static double RED_LOWER_RESET_HEADING_DEG = 270.0;
+    /*
+     * Lower corner reset pose (1 Dec 2026), measured against the upper corner reset:
+     *   upper reset -> drive to the lower corner: odometry read (4.1, 31.0, 272)
+     *   lower reset (old 6.1, 7.5, 270) -> drive to the upper corner: read (12.9, 106.7, 88.1)
+     *     instead of (6.1, 134.0, 90), i.e. the lower corner is really ~Y 35.6, heading ~272
+     * Both tests agree the robot sits ~2 deg rotated there (272, not 270) and well short of the
+     * low-Y wall; the two Y values (31.0, 35.6) are averaged. NaN X/Y = against the wall.
+     */
+    public static double lowerResetXIn = 4.1;
+    public static double lowerResetYIn = 33.3;
+
+    public static double RED_LOWER_RESET_HEADING_DEG = 272.0;   // 1 Dec 2026: 270 -> 272
     public static double RED_UPPER_RESET_HEADING_DEG = 90.0;
     public static double BLUE_LOWER_RESET_HEADING_DEG = 270.0;
     public static double BLUE_UPPER_RESET_HEADING_DEG = 90.0;
@@ -162,8 +196,8 @@ public class CombinedTeleOp extends OpMode {
      * Turning has its own, gentler-to-tune limits. driveRampEnabled = false = old behaviour.
      * If it still tips, lower driveDecelPerSecond; if it feels like it slides on, raise it.
      */
-    public static boolean driveRampEnabled = false;   // 30 Nov 2026: rolled back
-    public static double driveDecelPerSecond = 2.5;
+    public static boolean driveRampEnabled = true;   // 2 Dec 2026: back on (softens stops before the brake)
+    public static double driveDecelPerSecond = 3.0;   // 2 Dec 2026: full-speed stop in 0.33 s (4.0 / 0.25 s was tipping)
     public static double driveAccelPerSecond = 0.0;
     public static double turnDecelPerSecond = 4.0;
     public static double turnAccelPerSecond = 0.0;
@@ -175,7 +209,7 @@ public class CombinedTeleOp extends OpMode {
      * can pitch the robot forward; coast lets the ramp do the slowing. The robot rolls a
      * little further after the stick is released. Read in INIT. false = leave Constants' setting.
      */
-    public static boolean teleOpDriveCoast = false;   // 30 Nov 2026: brake back on (ramp still softens stops)
+    public static boolean teleOpDriveCoast = false;   // brake mode; the drive ramp softens stops first
 
     /*
      * Stick clean-up (29 Nov 2026).
@@ -221,8 +255,8 @@ public class CombinedTeleOp extends OpMode {
      * intakeShootFeedScale scales RobotConstants.frontFeedSpeed/backFeedSpeed while shooting.
      * 0.9 and 1.0 = the old, faster feed.
      */
-    public static double feederShootPower = 0.75;   // 30 Nov: 0.50 -> 0.75
-    public static double intakeShootFeedScale = 0.60;
+    public static double feederShootPower = 1.0;   // 2 Dec: 0.50 -> 0.75 -> 1.0
+    public static double intakeShootFeedScale = 1.0;   // 2 Dec 2026: 0.85 -> 1.0 (push the last ball through)
 
     public static boolean detailedTelemetry = true;   // 30 Nov 2026: on for tuning; set false for competition
 
@@ -241,7 +275,7 @@ public class CombinedTeleOp extends OpMode {
     // adjust leadScale until moving shots land (1.0 = trust the table);
     // then drive straight toward/away and check range (LUT distance).
     // ---------------------------------------------------------------------
-    public static boolean shootOnMoveEnabled = true;   // 29 Nov 2026: back on with calmer filtering + measured flight times
+    public static boolean shootOnMoveEnabled = true;   // 2 Dec 2026: back on (was off 30 Nov: turret spiked stopping at the wall)
     // 29 Nov 2026: from the fast-auto video (30 fps, +/-0.03 s). Measured about 0.50 s at
     // ~30 in, 0.55-0.60 s at ~50 in and 0.45-0.50 s at ~62 in: the high lob makes flight time
     // nearly flat with distance (it's set mostly by how high the ball goes). Placeholders
@@ -333,11 +367,28 @@ public class CombinedTeleOp extends OpMode {
      * relocMinCorrectionIn are left alone. Every applied correction is written to the robot
      * log ("Reloc"). Accuracy is that of the distance fit (~1-2 in).
      */
-    public static boolean cameraRelocEnabled = true;
+    public static boolean cameraRelocEnabled = false;   // 2 Dec 2026: off until the Limelight distance fit is redone (it was dragging the pose)
     public static int relocMinTags = 3;
     public static double relocMaxSpeedInPerS = 3.0;
     public static double relocMaxTurnDegPerS = 10.0;
     public static double relocGain = 0.2;
+    /*
+     * true (1 Dec 2026) = camera relocalisation only while the UPPER goal is selected. The
+     * Limelight distance fit was measured in front of the upper goal; from the low side the
+     * camera sees the cell at a steep angle, the distance comes out wrong and the nudged pose
+     * was pushing the aim right. The pose is still corrected once back on the upper side.
+     */
+    public static boolean relocUpperGoalOnly = true;
+    /*
+     * Limelight fine aim per goal (2 Dec 2026). The upper goal uses its own cell's tags
+     * (LimelightCam.aimCellSide, FAR: red 30-33). Before, the lower goal ALSO used those tags,
+     * so the camera steered the lower-goal aim toward the upper goal.
+     *   lowerGoalVisionCell = "AUDIENCE" -> lower goal fine-aims on its own cell
+     *                         (red 34-37, blue 38-41); "OFF" -> lower goal = odometry aim only.
+     * Any held correction is dropped when the selected goal changes, so one goal's correction
+     * is never applied to the other.
+     */
+    public static String lowerGoalVisionCell = "AUDIENCE";
     public static double relocMaxJumpIn = 18.0;
     public static double relocMinCorrectionIn = 0.5;
 
@@ -484,6 +535,14 @@ public class CombinedTeleOp extends OpMode {
     public static boolean rumbleOnEndgame = true;
     public static double teleOpLengthSeconds = 120.0;
     public static double endgameWarnSecondsLeft = 20.0;
+    /*
+     * Final countdown (1 Dec 2026): for the last finalCountdownSeconds of TeleOp, BOTH
+     * controllers pulse every finalPulseIntervalMs (finalPulseMs long), stopping at 0.
+     */
+    public static boolean rumbleFinalCountdown = true;
+    public static double finalCountdownSeconds = 10.0;
+    public static double finalPulseIntervalMs = 1000.0;
+    public static double finalPulseMs = 300.0;
 
     /*
      * Low battery warning: "!! LOW BATTERY" when the (filtered) battery voltage has been
@@ -556,6 +615,7 @@ public class CombinedTeleOp extends OpMode {
     private double llWeight = 0.0;                  // 0 = all odometry, 1 = all Limelight
     private long lastShotDistanceNs = 0L;
     private boolean llUsable = false;
+    private boolean llRangeIsUpper = true;   // which goal's tags the LL range was measured on
     private double llCorrectedIn = Double.NaN;
 
     // Camera relocalisation state
@@ -731,6 +791,7 @@ public class CombinedTeleOp extends OpMode {
         resetHeadingLock();
         matchTimer.reset();
         endgameWarned = false;
+        lastFinalPulseMs = -1e9;
         prevShooterReady = false;
         prevSlotFull = intake.isBallConfirmed();   // no FULL buzz for balls already loaded
         lastAimLimitRumbleMs = -1e9;
@@ -848,12 +909,17 @@ public class CombinedTeleOp extends OpMode {
 
         // Distance only at full speed, so the lookup table doesn't override idle
         updateShotDistance();
+        outtake.setLutOffsets(upperGoalSelected ? upperGoalTpsOffset : lowerGoalTpsOffset,
+                upperGoalSelected ? upperGoalHoodOffset : lowerGoalHoodOffset);
+        double lutDistanceIn = shotDistanceIn
+                + (upperGoalSelected ? 0.0 : (Double.isFinite(lowerGoalDistanceOffsetIn)
+                                              ? lowerGoalDistanceOffsetIn : 0.0));
         outtake.setGoalDistance(shooterActive
                 && !fixedShootingMode
                 && targetValid
                 && poseEstablished
                 && Double.isFinite(shotDistanceIn)
-                ? shotDistanceIn : Double.NaN);
+                ? lutDistanceIn : Double.NaN);
         aimMs = lap();
 
         // One update only. Calling Outtake.update() twice may distort its timing.
@@ -1484,6 +1550,17 @@ public class CombinedTeleOp extends OpMode {
      * Reads the newest Limelight result and hands the goal cluster's bearing
      * to the turret. Cheap: the SDK polls the Limelight in the background.
      */
+    private boolean visionWasUpperGoal = true;
+
+    /** Cell the lower goal fine-aims on, or null for none (lowerGoalVisionCell). */
+    private static LimelightCam.HiveSide lowerGoalVisionSide() {
+        if (lowerGoalVisionCell == null) return null;
+        String v = lowerGoalVisionCell.trim().toUpperCase();
+        if (v.equals("AUDIENCE")) return LimelightCam.HiveSide.AUDIENCE;
+        if (v.equals("FAR")) return LimelightCam.HiveSide.FAR;
+        return null;
+    }
+
     private void updateVision() {
         long startNs = System.nanoTime();
         if (!visionAvailable || !visionEnabled || !allianceKnown()) {
@@ -1491,16 +1568,34 @@ public class CombinedTeleOp extends OpMode {
             visionMs = 0.0;
             return;
         }
+        // Drop any correction from the other goal when the selection changes
+        if (upperGoalSelected != visionWasUpperGoal) {
+            turret.clearVisionMeasurement();
+            turret.clearVisionCorrection();
+            visionWasUpperGoal = upperGoalSelected;
+        }
+        LimelightCam.HiveSide lowerSide = lowerGoalVisionSide();
+        if (!upperGoalSelected && lowerSide == null) {
+            turret.clearVisionMeasurement();   // lower goal: odometry aim only
+            visionMs = (System.nanoTime() - startNs) / 1_000_000.0;
+            return;
+        }
         try {
             limelightCam.update();
-            LimelightCam.HiveDetection d = limelightCam.getAimDetection(
-                    activeAlliance == PoseStorage.Alliance.RED
-                            ? LimelightCam.Alliance.RED : LimelightCam.Alliance.BLUE);
+            LimelightCam.Alliance camAlliance = activeAlliance == PoseStorage.Alliance.RED
+                    ? LimelightCam.Alliance.RED : LimelightCam.Alliance.BLUE;
+            LimelightCam.HiveDetection d = upperGoalSelected
+                    ? limelightCam.getAimDetection(camAlliance)
+                    : limelightCam.getHiveDetection(new LimelightCam.HiveCell(camAlliance, lowerSide));
             if (d != null) {
                 turret.setVisionMeasurement(true, d.bearing, limelightCam.getFrameId());
-                recordLimelightRange(d.range, d.tagCount);
-                lastGoalBearingDeg = d.bearing;
-                lastGoalFrameId = limelightCam.getFrameId();
+                // Distance check / relocalisation are fitted to the upper goal only
+                // Distance check for both goals; relocalisation uses the upper goal only
+                recordLimelightRange(d.range, d.tagCount, upperGoalSelected);
+                if (upperGoalSelected) {
+                    lastGoalBearingDeg = d.bearing;
+                    lastGoalFrameId = limelightCam.getFrameId();
+                }
             } else {
                 turret.clearVisionMeasurement();
             }
@@ -1534,11 +1629,12 @@ public class CombinedTeleOp extends OpMode {
     // Distance check (logging only)
     // ---------------------------------------------------------------------
 
-    private void recordLimelightRange(double rangeIn, int tags) {
+    private void recordLimelightRange(double rangeIn, int tags, boolean upperGoal) {
         if (!Double.isFinite(rangeIn) || rangeIn <= 0.0) return;
         long now = System.nanoTime();
-        // Restart the smoothing after a gap, so an old value doesn't drag
-        boolean gap = (now - llLastSeenNs) / 1e6 > 300.0;
+        // Restart the smoothing after a gap or a goal change, so an old value doesn't drag
+        boolean gap = (now - llLastSeenNs) / 1e6 > 300.0 || upperGoal != llRangeIsUpper;
+        llRangeIsUpper = upperGoal;
         double a = Math.max(0.0, Math.min(1.0, limelightRangeAlpha));
         llRangeSmoothedIn = (gap || !Double.isFinite(llRangeSmoothedIn))
                 ? rangeIn : llRangeSmoothedIn + a * (rangeIn - llRangeSmoothedIn);
@@ -1563,9 +1659,10 @@ public class CombinedTeleOp extends OpMode {
         if (odometryFaulted || !poseEstablished || !validPose(pose)) {
             relocStatus = "NO POSE"; return;
         }
-        if (lastGoalFrameId == lastRelocFrameId || !limelightRangeFresh()
+        if (relocUpperGoalOnly && !upperGoalSelected) { relocStatus = "LOWER GOAL (off)"; return; }
+        if (lastGoalFrameId == lastRelocFrameId || !limelightRangeFresh() || !llRangeIsUpper
                 || !Double.isFinite(lastGoalBearingDeg)) {
-            if (!limelightRangeFresh()) relocStatus = "NO GOAL TAGS";
+            if (!limelightRangeFresh() || !llRangeIsUpper) relocStatus = "NO GOAL TAGS";
             return;
         }
         if (llTagCount < Math.max(1, relocMinTags)) {
@@ -1637,7 +1734,7 @@ public class CombinedTeleOp extends OpMode {
     private void updateShotDistance() {
         llCorrectedIn = correctedLimelightDistance();
         llUsable = distanceSource == DistanceSource.LIMELIGHT_WHEN_VISIBLE
-                && upperGoalSelected   // the camera's cell (and the fit) is the upper goal
+                && upperGoalSelected && llRangeIsUpper   // the fit is for the upper goal
                 && limelightRangeFresh()
                 && llTagCount >= Math.max(1, llMinTags)
                 && robotSpeed <= llMaxSpeedInPerS
@@ -1696,7 +1793,7 @@ public class CombinedTeleOp extends OpMode {
         distanceLogTimer.reset();
 
         Pose p = validPose(pose) ? pose : null;
-        RobotLog.ii(logTag, "DistCheck %s odo %.1f | LL %.1f (raw %.1f, %d tags) | diff %+.1f"
+        RobotLog.ii(logTag, "DistCheck %s " + (llRangeIsUpper ? "UPPER" : "LOWER") + " odo %.1f | LL %.1f (raw %.1f, %d tags) | diff %+.1f"
                         + " | pose (%.1f, %.1f, %.0f) | speed %.0f | TPS %.0f/%.0f"
                         + " | used %.1f %s | corrected %.1f | turret %.1f",
                 burstStarted ? "SHOT" : "still",
@@ -1842,7 +1939,9 @@ public class CombinedTeleOp extends OpMode {
                 ? (upper ? RED_UPPER_RESET_HEADING_DEG : RED_LOWER_RESET_HEADING_DEG)
                 : (upper ? BLUE_UPPER_RESET_HEADING_DEG : BLUE_LOWER_RESET_HEADING_DEG);
         double x = redGeometry ? halfWidth : FIELD_SIZE_IN - halfWidth;
-        double y = upper ? FIELD_SIZE_IN - halfLength : halfLength;
+        if (!upper && redGeometry && Double.isFinite(lowerResetXIn)) x = lowerResetXIn;
+        double y = upper ? FIELD_SIZE_IN - halfLength
+                : Double.isFinite(lowerResetYIn) ? lowerResetYIn : halfLength;
         if (!validFieldPoint(x, y)) { status = "Corner reset blocked: invalid geometry"; return; }
 
         if (applyPoseReset(new Pose(x, y, Math.toRadians(heading)))) {
@@ -2258,6 +2357,7 @@ public class CombinedTeleOp extends OpMode {
     private boolean prevSlotFull = false;
     private double lastAimLimitRumbleMs = -1e9;
     private boolean endgameWarned = false;
+    private double lastFinalPulseMs = -1e9;
     private double lowVoltageSinceMs = -1.0;
     private boolean lowBattery = false;
 
@@ -2287,6 +2387,15 @@ public class CombinedTeleOp extends OpMode {
             gamepad1.rumbleBlips(4);
             gamepad2.rumbleBlips(4);
             endgameWarned = true;
+        }
+
+        // Last finalCountdownSeconds: pulse both pads every finalPulseIntervalMs
+        if (rumbleFinalCountdown && secondsLeft > 0.0 && secondsLeft <= finalCountdownSeconds
+                && nowMs - lastFinalPulseMs >= finalPulseIntervalMs) {
+            int pulse = (int) Math.max(50.0, finalPulseMs);
+            gamepad1.rumble(1.0, 1.0, pulse);
+            gamepad2.rumble(1.0, 1.0, pulse);
+            lastFinalPulseMs = nowMs;
         }
 
         double volts = outtake.getVoltage();
@@ -2491,9 +2600,11 @@ public class CombinedTeleOp extends OpMode {
         telemetry.addData("Shot Distance", "%.1f in (%s) | LL corrected %.1f | source %s",
                 shotDistanceIn, shotDistanceSource(), llCorrectedIn, distanceSource);
         telemetry.addData("Distance Check", limelightRangeFresh()
-                ? String.format("odo %.1f | LL %.1f (%d tags) | diff %+.1f in",
+                ? String.format("%s | odo %.1f | LL %.1f (%d tags) | diff %+.1f in",
+                llRangeIsUpper ? "UPPER" : "LOWER",
                 odoDistanceIn, llRangeSmoothedIn, llTagCount, llRangeSmoothedIn - odoDistanceIn)
-                : String.format("odo %.1f | LL not in view", odoDistanceIn));
+                : String.format("%s | odo %.1f | LL not in view",
+                upperGoalSelected ? "UPPER" : "LOWER", odoDistanceIn));
         telemetry.addData("Shoot on Move", shootOnMoveEnabled
                 ? String.format("ON | %.0f in/s, %.0f deg/s | lead (%.1f, %.1f) in | tof %.2f s | dist %.0f -> %.0f in",
                 robotSpeed, Math.toDegrees(omega), leadX, leadY, tofS, realDistanceIn, distanceToGoalIn)
