@@ -106,7 +106,7 @@ public class fastRed2Tip extends OpMode {
     public static double shootIntakeFeedScale = 0.60;
 
     public static double FIRST_FLOWER_INTAKE_HOLD_SECONDS = 0.50;   // was 0.75
-    public static double SECOND_FLOWER_INTAKE_HOLD_SECONDS = 0.35;  // was 0.45
+    public static double SECOND_FLOWER_INTAKE_HOLD_SECONDS = 0.55;  // 2 Dec 2026: 0.35 -> 0.55
     public static double FLOWER_REVERSE_CLEAR_SECONDS = 0.25;       // was 0.35
     public static double FLOWER_LIFT_DELAY_SECONDS = 0.15;          // was 0.20
 
@@ -119,7 +119,7 @@ public class fastRed2Tip extends OpMode {
     public static int secondBumpRepeats = 1;
     public static double bumpBackIn = 8.0;          // how far to back off, inches (was 4.0)
     public static double bumpSpeed = 0.45;          // path speed for both moves
-    public static double bumpHoldSeconds = 0.25;    // intake hold after driving back in
+    public static double bumpHoldSeconds = 0.40;    // intake hold after driving back in (2 Dec: 0.25 -> 0.40)
     public static double bumpTimeoutSeconds = 1.5;  // per move (stall detection usually ends it first)
 
     /*
@@ -133,9 +133,9 @@ public class fastRed2Tip extends OpMode {
      */
     public static boolean bumpUntilBall = true;
     public static int maxBumpsFirstFlower = 3;
-    public static int maxBumpsSecondFlower = 3;
+    public static int maxBumpsSecondFlower = 4;     // 2 Dec 2026: 3 -> 4
     public static double ballFullHoldSeconds = 0.25;
-    public static double bumpUntilBallMaxSeconds = 3.0;
+    public static double bumpUntilBallMaxSeconds = 4.5;   // 2 Dec 2026: 3.0 -> 4.5 (room for 4 bumps)
 
     // Long drive toward the wall (path 4) moved toward the HIVE (27 Nov 2026), to keep clear of
     // the partner parking on our side. Shifts the end of path 3 and both ends of path 4 in +X

@@ -628,10 +628,11 @@ public class Outtake {
         } else {
             feedLinkOnSinceNs = 0L;
         }
-        boolean tail = Double.isFinite(feedLinkMaxSeconds) && feedLinkMaxSeconds > 0.0
+        double maxSeconds = fl ? ovMaxSeconds : feedLinkMaxSeconds;
+        boolean tail = Double.isFinite(maxSeconds) && maxSeconds > 0.0
                 && feedLinkOnSinceNs != 0L
-                && (nowNs - feedLinkOnSinceNs) / 1e9 >= feedLinkMaxSeconds;
-        boolean linked = feedLinkEnabled && wanted > 0.0 && !tail;
+                && (nowNs - feedLinkOnSinceNs) / 1e9 >= maxSeconds;
+        boolean linked = (fl ? ovEnabled : feedLinkEnabled) && wanted > 0.0 && !tail;
         if (linked) {
             feedLinkScale = computeFeedLinkScale();
             wanted = feederRequested * feedLinkScale;
@@ -659,12 +660,12 @@ public class Outtake {
         double target = Math.abs(shooter.targetTPS);
         if (!Double.isFinite(target) || target <= 0.0) return 1.0;
 
-        double full = Double.isFinite(feedLinkFullBandFraction)
-                ? Math.abs(feedLinkFullBandFraction) : 0.015;
-        double low = Double.isFinite(feedLinkMinBandFraction)
-                ? Math.abs(feedLinkMinBandFraction) : 0.04;
-        double minScale = Double.isFinite(feedLinkMinScale)
-                ? clamp(feedLinkMinScale, 0.0, 1.0) : 0.30;
+        double fullSetting = fl ? ovFullBand : feedLinkFullBandFraction;
+        double lowSetting = fl ? ovMinBand : feedLinkMinBandFraction;
+        double minSetting = fl ? ovMinScale : feedLinkMinScale;
+        double full = Double.isFinite(fullSetting) ? Math.abs(fullSetting) : 0.015;
+        double low = Double.isFinite(lowSetting) ? Math.abs(lowSetting) : 0.04;
+        double minScale = Double.isFinite(minSetting) ? clamp(minSetting, 0.0, 1.0) : 0.30;
         if (low <= full) low = full + 0.001;
 
         double shortfall = (target - feedLinkTPS) / target;  // > 0 when slow
@@ -723,6 +724,28 @@ public class Outtake {
     private boolean firstBallArmed = true;
     private long feederOnSinceNs = 0L;
     private long feedLinkOnSinceNs = 0L;   // start of the current feed (feed link time limit)
+
+    // Per-OpMode feed link settings (3 Dec 2026). When set, they replace the static feedLink*
+    // settings for THIS Outtake only, so the TeleOp can run the feed link while the autos
+    // (their own Outtake, the static settings) keep it off.
+    private boolean fl = false;
+    private boolean ovEnabled = false;
+    private double ovMinScale, ovFullBand, ovMinBand, ovMaxSeconds;
+
+    public void setFeedLinkOverride(boolean enabled, double minScale, double fullBandFraction,
+                                    double minBandFraction, double maxSeconds) {
+        fl = true;
+        ovEnabled = enabled;
+        ovMinScale = minScale;
+        ovFullBand = fullBandFraction;
+        ovMinBand = minBandFraction;
+        ovMaxSeconds = maxSeconds;
+    }
+
+    /** Back to the static feedLink* settings. */
+    public void clearFeedLinkOverride() {
+        fl = false;
+    }
     private long feederOffSinceNs = 0L;
     private long firstBallReleasedNs = 0L;   // when the first ball went (start of the ramp)
     private double fullTargetTPS = 0.0;
