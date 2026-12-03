@@ -75,12 +75,18 @@ public class hiveTipRed extends OpMode {
      */
     public static boolean tipIgnoreIfVisibleAtStart = true;
     public static int tipMustDisappearFrames = 3;
+    /*
+     * 3 Dec 2026: the turret only moves to the watch position at START, so the camera sweeps
+     * across the field for a moment. Frames are ignored for this long after it starts moving,
+     * so nothing seen mid-sweep can count as the tip or as "visible at start".
+     */
+    public static double tipWatchSettleSeconds = 0.6;
 
     /*
      * Turret position during the tip wait (the camera turns with the turret).
      * NaN = FAR_WALL_TURRET_POSITION, i.e. facing the goal for the first shot, so there is no
-     * turret move (or settle wait) between the tip and the shot. The turret is set here in
-     * INIT, so check "Watched Cell" on the Driver Station before pressing start.
+     * turret move (or settle wait) between the tip and the shot. 3 Dec 2026: the turret now
+     * moves here at START, not in INIT (only the blocker moves in INIT).
      */
     // 30 Nov 2026: held at the old 0.35 so the camera still sees the same cell while the
     // first-shot turret moved to 0.30. NaN = use FAR_WALL_TURRET_POSITION.
@@ -482,12 +488,11 @@ public class hiveTipRed extends OpMode {
         Turret.velocityCompensationActive = false;
         intake.stopIntake();
         outtake.stopOuttake();
+        // 3 Dec 2026: the blocker is the only servo set in INIT. The flower and turret move
+        // at START, so nothing else on the robot moves until PLAY.
         robotSettings.block();
-        flower.flowerActivate(RobotConstants.flowerLiftPos);
 
         resetRuntimeState();
-        // Camera (on the turret) faces the HIVE / goal from INIT
-        setTipWatchTurretPosition();
     }
 
     @Override
@@ -503,8 +508,7 @@ public class hiveTipRed extends OpMode {
                 // shown as not seen
             }
         }
-        readWatchedCell();
-        turret.setFixedServoPosition(activeTurretPosition);
+        readWatchedCell();   // turret not moved in INIT (3 Dec 2026)
 
         Pose currentPose = follower.pose();
         if (currentPose != null) PoseStorage.setPose(currentPose);
@@ -538,6 +542,7 @@ public class hiveTipRed extends OpMode {
         follower.setPose(start);
         PoseStorage.setPose(start);
         resetRuntimeState();
+        // Servos move here, at PLAY: turret to the tip-watch position, flower up
         setTipWatchTurretPosition();
         stopIntakeAndBlock();
         flower.flowerActivate(RobotConstants.flowerLiftPos);
@@ -852,6 +857,8 @@ public class hiveTipRed extends OpMode {
     /** Counts NEW Limelight frames where the watched cell is in the tipped state. */
     private void updateHiveTipObservation() {
         if (!hiveTipWaitActive || !visionAvailable || hiveTipConfirmed || hiveTipTimedOut) return;
+        // Ignore frames while the turret is still swinging to the watch position
+        if (getRuntime() - turretMoveTime < Math.max(0.0, tipWatchSettleSeconds)) return;
 
         LimelightCam.HiveDetection watched = readWatchedCell();
         long frameId = limelightCam.getFrameId();
@@ -957,11 +964,11 @@ public class hiveTipRed extends OpMode {
                 ? tipWatchTurretPosition : FAR_WALL_TURRET_POSITION;
     }
 
-    /** Turret straight to the tip-watch position, counted as already settled. */
+    /** Turret to the tip-watch position at START; the settle time counts from now. */
     private void setTipWatchTurretPosition() {
         activeTurretPosition = clamp(tipWatchPosition() + AUTO_TURRET_TRIM, 0.0, 1.0);
         turret.setFixedServoPosition(activeTurretPosition);
-        turretMoveTime = -1000.0;   // long ago: no settle wait if the first shot uses it
+        turretMoveTime = getRuntime();
     }
 
     // ---------------------------------------------------------------------------------------
