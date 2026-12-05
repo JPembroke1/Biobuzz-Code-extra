@@ -16,7 +16,7 @@ public class Flower {
 
     public void init(HardwareMap hardwareMap) {
         flower = hardwareMap.get(Servo.class, "flower");
-        flower.setPosition(RobotConstants.flowerLiftPos);
+        //flower.setPosition(RobotConstants.flowerLiftPos);
     }
 
     public void flowerActivate(double flowerPos) {

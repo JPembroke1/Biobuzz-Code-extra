@@ -110,8 +110,8 @@ public class hiveTipRed extends OpMode {
     // From here down: fastRed2Tip's back end (paths 6-8, shots 2 and 3)
     // ---------------------------------------------------------------------------------------
 
-    // 30 Nov 2026: 0.35 -> 0.30 (higher = left, LEFT_SERVO_LIMIT = 1.0)
-    public static double FAR_WALL_TURRET_POSITION = 0.30;       // first (wall) shot
+    // 30 Nov 2026: 0.35 -> 0.30; 4 Dec: -> 0.29, a little less left (higher = left)
+    public static double FAR_WALL_TURRET_POSITION = 0.29;       // first (wall) shot
     public static double SECOND_FLOWER_TURRET_POSITION = 0.45;
     public static double TRAVEL_TURRET_POSITION = 0.50;
     public static double AUTO_TURRET_TRIM = 0.0;
@@ -134,9 +134,9 @@ public class hiveTipRed extends OpMode {
     // The first shot may come only TIP_FIRE_DELAY_SECONDS after start, so it gets longer.
     public static double firstShotReadyTimeoutSeconds = 2.5;
     public static double BLOCK_RELEASE_SECONDS = 0.35;
-    public static double FIRST_SHOT_FEED_SECONDS = 1.10;   // 30 Nov: 0.80 -> 1.10 (slower feed)   // the preload balls
+    public static double FIRST_SHOT_FEED_SECONDS = 1.50;   // 4 Dec: 1.10 -> 1.50, same as the flower shot
     // Second-flower shot (29 Nov 2026: 1.30 -> 1.00, same as fastRed2Tip)
-    public static double secondFlowerFeedSeconds = 1.30;   // 30 Nov: 1.00 -> 1.30 (slower feed)
+    public static double secondFlowerFeedSeconds = 1.50;   // 30 Nov: 1.00 -> 1.30; 4 Dec: -> 1.50 (slower feed)
 
     /*
      * Feed speed for this auto's shots only (30 Nov 2026). Outtake.feederPower (0.9, used by
@@ -144,8 +144,16 @@ public class hiveTipRed extends OpMode {
      * shooting; shootIntakeFeedScale scales the intake's push into the feeder (1.0 = as before).
      * A slower feed takes longer to empty, so raise the feed seconds above if a ball is left.
      */
-    public static double shootFeederPower = 0.50;   // 30 Nov: 0.70 -> 0.50
-    public static double shootIntakeFeedScale = 0.60;   // 30 Nov: 1.0 -> 0.60
+    // 4 Dec 2026: wall shot now the same slower feed as the second flower shot
+    public static double shootFeederPower = 0.50;   // 4 Dec: 0.50 -> 0.40 -> 0.50 (feeder 0.50, intake 0.50)
+    public static double shootIntakeFeedScale = 0.50;   // 30 Nov: 1.0 -> 0.60; 4 Dec: -> 0.50
+    /*
+     * Second flower shot only (4 Dec 2026): slower again than the wall shot above.
+     * The wall shot keeps shootFeederPower / shootIntakeFeedScale. Slower feed = longer to
+     * empty, so secondFlowerFeedSeconds went up with it.
+     */
+    public static double secondFlowerFeederPower = 0.50;   // 4 Dec: same as the wall shot
+    public static double secondFlowerIntakeFeedScale = 0.50;
 
     public static double SECOND_FLOWER_INTAKE_HOLD_SECONDS = 0.35;
     public static double FLOWER_LIFT_DELAY_SECONDS = 0.15;
@@ -275,7 +283,12 @@ public class hiveTipRed extends OpMode {
     public static double secondFlowerExtraIn = 8.0;
     private Pose point7() { return new Pose(43.0, 120.0 + secondFlowerExtraIn, Math.toRadians(90.0)); }
     private final Pose point8Start = poseFactory.of(43.0, 128.0, 90.0);
-    private final Pose point8 = poseFactory.of(0.0, 116.1719, 0.0);
+    /*
+     * Park end moved parkBackIn further BACK (4 Dec 2026). The robot parks facing +X (heading 0)
+     * with its back to the X = 0 wall, so "back" = -X, 2 in further toward that wall.
+     */
+    public static double parkBackIn = 2.0;
+    private Pose point8() { return new Pose(0.0 - parkBackIn, 116.1719, 0.0); }
 
     private static class Leg {
         final Pose plannedStart;
@@ -308,7 +321,7 @@ public class hiveTipRed extends OpMode {
     }
 
     private Leg leg8() {
-        return new Leg(point8Start, point8, PARK_SPEED, PATH8_TIMEOUT_SECONDS, "PATH 8",
+        return new Leg(point8Start, point8(), PARK_SPEED, PATH8_TIMEOUT_SECONDS, "PATH 8",
                 false, true);
     }
 
@@ -1065,10 +1078,13 @@ public class hiveTipRed extends OpMode {
 
     private void runShootFeed() {
         robotSettings.release();
-        double intakeScale = Math.max(0.0, Math.min(1.0, shootIntakeFeedScale));
+        boolean secondFlower = shotCount >= 2;
+        double intakeScale = Math.max(0.0, Math.min(1.0,
+                secondFlower ? secondFlowerIntakeFeedScale : shootIntakeFeedScale));
         intake.intake(RobotConstants.frontFeedSpeedAuto * intakeScale,
                 RobotConstants.backFeedSpeedAuto * intakeScale);
-        outtake.shooterPower(Math.max(0.0, Math.min(1.0, shootFeederPower)));
+        outtake.shooterPower(Math.max(0.0, Math.min(1.0,
+                secondFlower ? secondFlowerFeederPower : shootFeederPower)));
     }
 
     private void stopIntakeAndBlock() {

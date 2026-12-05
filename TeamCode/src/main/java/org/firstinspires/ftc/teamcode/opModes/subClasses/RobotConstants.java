@@ -113,5 +113,5 @@ public class RobotConstants {
     // -------------------------------------------------------------------------
 
     public static double flowerLiftPos = 0.0;
-    public static double flowerDropPos = 0.39;
+    public static double flowerDropPos = 0.475;
 }

@@ -45,8 +45,8 @@ public class parkRed extends OpMode {
     // Optional wait before driving, e.g. to let a partner clear the way
     public static double startDelaySeconds = 0.0;
 
-    public static double parkSpeed = 0.20;
-    public static double parkTimeoutSeconds = 4.0;
+    public static double parkSpeed = 0.60;
+    public static double parkTimeoutSeconds = 6.0;
 
     public static double travelTurretPosition = 0.50;
 

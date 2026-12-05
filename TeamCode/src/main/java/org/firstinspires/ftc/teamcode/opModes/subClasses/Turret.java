@@ -350,9 +350,9 @@ public class Turret {
                         TURRET_SERVO_NAME
                 );
 
-        turretServo.setDirection(
-                Servo.Direction.FORWARD
-        );
+//        turretServo.setDirection(
+//                Servo.Direction.FORWARD
+//        );
 
         lastCommandedServo = Double.NaN;
 
@@ -363,7 +363,7 @@ public class Turret {
 
         selectAllianceGoal();
 
-        setCentre();
+        //setCentre();
     }
 
     // ---------------------------------------------------------------------

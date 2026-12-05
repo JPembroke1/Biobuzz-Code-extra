@@ -18,9 +18,9 @@ public class RobotSettings {
                 Servo.Direction.FORWARD
         );
 
-        blockServo.setPosition(
-                RobotConstants.blockClosePos
-        );
+//        blockServo.setPosition(
+//                RobotConstants.blockClosePos
+//        );
     }
 
     public void block() {
